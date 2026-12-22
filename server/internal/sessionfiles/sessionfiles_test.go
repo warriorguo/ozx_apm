@@ -186,13 +186,13 @@ func TestUpload_SmallArchive(t *testing.T) {
 		t.Fatalf("parts left: %v", keys)
 	}
 	// The download is the archive.
-	rc, n, err := e.svc.Open(context.Background(), *f)
+	d, err := e.svc.Open(context.Background(), *f)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _ := io.ReadAll(rc)
-	rc.Close()
-	if n != int64(len(data)) || !bytes.Equal(got, data) {
+	got, _ := io.ReadAll(d.Body)
+	d.Body.Close()
+	if d.Size != int64(len(data)) || d.SHA256 != shaHex(data) || !bytes.Equal(got, data) {
 		t.Fatal("download differs")
 	}
 	// Committing again is a no-op; creating again answers complete.

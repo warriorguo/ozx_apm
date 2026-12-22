@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path"
 	"strings"
 	"sync"
-	"unicode/utf8"
 )
 
 // ValidateArchive checks that the zip is OZX's session directory and
@@ -45,25 +43,10 @@ func ValidateArchive(r io.ReaderAt, size int64, recording string) (int, uint64, 
 	seen := map[string]bool{}
 	for _, f := range zr.File {
 		name := f.Name
-		if !utf8.ValidString(name) || len(name) > 512 || strings.ContainsAny(name, "\\\x00:") {
-			return 0, 0, fmt.Errorf("entry %q: invalid name", name)
-		}
-		if !strings.HasPrefix(name, root) {
-			return 0, 0, fmt.Errorf("entry %q is outside %s", name, root)
+		if err := checkEntryName(name, root); err != nil {
+			return 0, 0, err
 		}
 		isDir := strings.HasSuffix(name, "/")
-		clean := path.Clean(name)
-		if isDir {
-			clean += "/"
-		}
-		if clean != name || strings.Contains(name, "//") {
-			return 0, 0, fmt.Errorf("entry %q is not a clean relative path", name)
-		}
-		for _, seg := range strings.Split(strings.TrimSuffix(name, "/"), "/") {
-			if seg == "" || seg == "." || seg == ".." {
-				return 0, 0, fmt.Errorf("entry %q has an empty, . or .. segment", name)
-			}
-		}
 		if seen[name] {
 			return 0, 0, fmt.Errorf("entry %q appears twice", name)
 		}

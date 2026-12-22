@@ -25,6 +25,8 @@
 // Storage: <prefix>tmp/<upload>/<n> (parts, deleted at commit or after
 // IncompleteDays), <prefix>sessions/<yyyy>/<mm>/<dd>/<upload>.zip (the
 // recording, deleted after Retention). Index: storage.SessionFilesTable.
+//
+// Recordings still being made are sent in segments instead: live.go (APM-28).
 package sessionfiles
 
 import (
@@ -165,6 +167,9 @@ type Error struct {
 	Message    string
 	RetryAfter int   // seconds, with Retry
 	Missing    []int // commit: the parts still missing
+	// Live recordings (APM-28).
+	NextSegment *int     // the segment the server expects; every file again from offset 0
+	Resend      []string // finish: files to send again from offset 0
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -196,6 +201,7 @@ type Service struct {
 	mu      sync.Mutex
 	cache   map[string]cachedUpload
 	commits map[string]*commitRun
+	live    map[string]chan struct{} // live recordings with a request under way
 }
 
 type cachedUpload struct {
@@ -211,7 +217,7 @@ func New(store Store, obj Objects, cfg Config, logger *zap.Logger) *Service {
 	}
 	return &Service{store: store, obj: obj, cfg: cfg, logger: logger, now: time.Now,
 		partSlots: make(chan struct{}, cfg.ConcurrentParts), commitSlots: make(chan struct{}, cfg.ConcurrentCommits),
-		cache: map[string]cachedUpload{}, commits: map[string]*commitRun{}}
+		cache: map[string]cachedUpload{}, commits: map[string]*commitRun{}, live: map[string]chan struct{}{}}
 }
 
 // SetClock replaces the clock (tests).
@@ -605,6 +611,9 @@ func (s *Service) PutPart(ctx context.Context, uploadID string, n int, deviceID,
 	case models.SessionFileFailed:
 		return reject(http.StatusConflict, "upload_failed", "upload %s failed: %s", uploadID, f.Error)
 	}
+	if f.Status == models.SessionFileRecording {
+		return reject(http.StatusConflict, "upload_conflict", "upload %s is a live recording: it has segments, not parts", uploadID)
+	}
 	if n < 0 || n >= int(f.PartCount) {
 		return badRequest("part %d out of range (0-%d)", n, f.PartCount-1)
 	}
@@ -666,6 +675,9 @@ func (s *Service) Commit(ctx context.Context, uploadID string, req CommitRequest
 	}
 	if e := checkOwner(f, req.DeviceID); e != nil {
 		return nil, e
+	}
+	if f.Status == models.SessionFileRecording {
+		return nil, reject(http.StatusConflict, "upload_conflict", "upload %s is a live recording: finish it", uploadID)
 	}
 	if req.SHA256 != f.SHA256 || req.SizeBytes != int64(f.SizeBytes) {
 		return nil, reject(http.StatusConflict, "upload_conflict", "size or checksum differ from the upload's")
@@ -917,7 +929,7 @@ func (s *Service) List(ctx context.Context, f models.SessionFileFilter) ([]model
 	return s.store.ListSessionFiles(ctx, f)
 }
 
-// Availability returns the completed recordings of the sessions.
+// Availability returns the downloadable recordings of the sessions.
 func (s *Service) Availability(ctx context.Context, sessionIDs []string) ([]models.SessionFileAvailability, error) {
 	return s.store.SessionFileAvailability(ctx, sessionIDs)
 }
@@ -930,7 +942,32 @@ func (s *Service) Get(ctx context.Context, uploadID string) (*models.SessionFile
 	return s.store.GetSessionFile(ctx, uploadID)
 }
 
-// Open opens a completed upload's archive.
-func (s *Service) Open(ctx context.Context, f models.SessionFile) (io.ReadCloser, int64, error) {
-	return s.obj.GetObject(ctx, f.ObjectKey)
+// Download is a recording's zip. SHA256 is the digest of exactly these bytes.
+type Download struct {
+	Body   io.ReadCloser
+	Size   int64
+	SHA256 string
+	Status string
+}
+
+// Open opens the archive of a complete recording, or joins what has arrived
+// of one still recording (ErrNothingRecorded: nothing yet).
+func (s *Service) Open(ctx context.Context, f models.SessionFile) (*Download, error) {
+	if f.Status == models.SessionFileRecording {
+		d, err := s.openLive(ctx, f)
+		if err == nil || !objstore.IsNotFound(err) {
+			return d, err
+		}
+		// Finished since the row was read (its segments are deleted then)?
+		cur, gerr := s.store.GetSessionFile(ctx, f.UploadID)
+		if gerr != nil || cur == nil || cur.Status != models.SessionFileComplete {
+			return nil, err
+		}
+		f = *cur
+	}
+	body, size, err := s.obj.GetObject(ctx, f.ObjectKey)
+	if err != nil {
+		return nil, err
+	}
+	return &Download{Body: body, Size: size, SHA256: f.SHA256, Status: f.Status}, nil
 }

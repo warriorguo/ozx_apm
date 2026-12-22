@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/warriorguo/ozx_apm/server/internal/models"
+	"github.com/warriorguo/ozx_apm/server/internal/sessionfiles"
 	"github.com/warriorguo/ozx_apm/server/internal/storage"
 )
 
@@ -49,11 +50,12 @@ func (f *fakeSessionFiles) Get(ctx context.Context, id string) (*models.SessionF
 	return &x, nil
 }
 
-func (f *fakeSessionFiles) Open(ctx context.Context, x models.SessionFile) (io.ReadCloser, int64, error) {
+func (f *fakeSessionFiles) Open(ctx context.Context, x models.SessionFile) (*sessionfiles.Download, error) {
 	if f.openErr != nil {
-		return nil, 0, f.openErr
+		return nil, f.openErr
 	}
-	return io.NopCloser(bytes.NewReader(f.content)), int64(len(f.content)), nil
+	return &sessionfiles.Download{Body: io.NopCloser(bytes.NewReader(f.content)), Size: int64(len(f.content)),
+		SHA256: strings.Repeat("d", 64), Status: x.Status}, nil
 }
 
 const (
@@ -302,5 +304,34 @@ func TestPrivacyDelete_PlayerRecordingsFailure_KeepsEverything(t *testing.T) {
 	d := decodeDeletion(t, w)
 	if d.Status != "failed" || !strings.Contains(d.Error, "run it again") || store.rows["ops_events"]["p-1"] != 3 {
 		t.Fatalf("%d %+v, ops rows %d", w.Code, d, store.rows["ops_events"]["p-1"])
+	}
+}
+
+// APM-28: a recording still being made is listed and downloaded; the row's
+// SHA-256 is its last segment's and is not shown as the archive's.
+func TestSessionFilesAPI_LiveRecording(t *testing.T) {
+	now := time.Now()
+	h, svc := newSFHandler(now)
+	live := "11112222333344445555666677778888"
+	svc.files = map[string]models.SessionFile{live: {UploadID: live, Status: models.SessionFileRecording, PartCount: 3,
+		RecordingName: "2026-10-20_153042", ExpiresAt: now.Add(time.Hour), SHA256: strings.Repeat("e", 64)}}
+	for _, w := range []*httptest.ResponseRecorder{
+		sfRequest(h.List, "GET", "/api/session-files?status=recording", "", sfToken),
+		sfRequest(h.Detail, "GET", "/api/session-files/detail?upload_id="+live, "", sfToken),
+	} {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"recording"`) || strings.Contains(w.Body.String(), "eeee") {
+			t.Errorf("%d %s", w.Code, w.Body)
+		}
+	}
+	if w := sfRequest(h.Link, "POST", "/api/session-files/link", `{"upload_id":"`+live+`"}`, sfToken); w.Code != 200 {
+		t.Errorf("link: %d %s", w.Code, w.Body)
+	}
+	w := sfRequest(h.Download, "GET", "/api/session-files/download?upload_id="+live, "", sfToken)
+	if w.Code != 200 || w.Header().Get("X-Apm-Status") != "recording" || w.Header().Get("X-Apm-Sha256") != strings.Repeat("d", 64) {
+		t.Errorf("download: %d %v", w.Code, w.Header())
+	}
+	svc.openErr = sessionfiles.ErrNothingRecorded
+	if w := sfRequest(h.Download, "GET", "/api/session-files/download?upload_id="+live, "", sfToken); w.Code != 409 {
+		t.Errorf("nothing yet: %d", w.Code)
 	}
 }

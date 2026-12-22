@@ -35,6 +35,9 @@ func (r *Repository) InsertSessionFile(ctx context.Context, f models.SessionFile
 	return batch.Send()
 }
 
+// downloadableSessionFiles: a live recording can be downloaded up to its last segment.
+var downloadableSessionFiles = []string{models.SessionFileComplete, models.SessionFileRecording}
+
 func scanSessionFiles(rows interface {
 	Next() bool
 	Scan(dest ...interface{}) error
@@ -109,7 +112,7 @@ func (r *Repository) ListSessionFiles(ctx context.Context, f models.SessionFileF
 	switch f.Status {
 	case "all":
 	case "":
-		add("status = ?", models.SessionFileComplete)
+		add("status IN ?", downloadableSessionFiles)
 	default:
 		add("status = ?", f.Status)
 	}
@@ -141,11 +144,12 @@ func (r *Repository) SessionFileDeviceUsage(ctx context.Context, deviceID string
 }
 
 // SessionFilesToExpire returns uploads past their expiry, and uploads still
-// not committed that were started before staleBefore, oldest first.
+// not committed that were started before staleBefore (not live recordings:
+// one cut short is kept like a complete one), oldest first.
 func (r *Repository) SessionFilesToExpire(ctx context.Context, now, staleBefore time.Time, limit int) ([]models.SessionFile, error) {
 	rows, err := r.client.conn.Query(ctx, "SELECT "+sessionFileColumns+" FROM "+SessionFilesTable+
-		" FINAL WHERE expires_at <= toDateTime(toInt64(?)) OR (status != ? AND created_at < fromUnixTimestamp64Milli(toInt64(?))) ORDER BY created_at LIMIT ?",
-		now.Unix(), models.SessionFileComplete, staleBefore.UnixMilli(), limit)
+		" FINAL WHERE expires_at <= toDateTime(toInt64(?)) OR (status NOT IN ? AND created_at < fromUnixTimestamp64Milli(toInt64(?))) ORDER BY created_at LIMIT ?",
+		now.Unix(), downloadableSessionFiles, staleBefore.UnixMilli(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("session files to expire: %w", err)
 	}
@@ -211,7 +215,7 @@ func (r *Repository) DeleteSessionFileRows(ctx context.Context, uploadIDs []stri
 	return nil
 }
 
-// SessionFileAvailability returns the completed uploads of the sessions
+// SessionFileAvailability returns the downloadable uploads of the sessions
 // (no file content, no device): what the session time line and the
 // exception page show as "has a recording".
 func (r *Repository) SessionFileAvailability(ctx context.Context, sessionIDs []string) ([]models.SessionFileAvailability, error) {
@@ -219,15 +223,15 @@ func (r *Repository) SessionFileAvailability(ctx context.Context, sessionIDs []s
 	if len(sessionIDs) == 0 {
 		return out, nil
 	}
-	rows, err := r.client.conn.Query(ctx, "SELECT session_id, upload_id, size_bytes, created_at FROM "+SessionFilesTable+
-		" FINAL WHERE session_id IN ? AND status = ? ORDER BY created_at DESC LIMIT 500", sessionIDs, models.SessionFileComplete)
+	rows, err := r.client.conn.Query(ctx, "SELECT session_id, upload_id, status, size_bytes, created_at FROM "+SessionFilesTable+
+		" FINAL WHERE session_id IN ? AND status IN ? ORDER BY created_at DESC LIMIT 500", sessionIDs, downloadableSessionFiles)
 	if err != nil {
 		return nil, fmt.Errorf("session file availability: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var a models.SessionFileAvailability
-		if err := rows.Scan(&a.SessionID, &a.UploadID, &a.SizeBytes, &a.CreatedAt); err != nil {
+		if err := rows.Scan(&a.SessionID, &a.UploadID, &a.Status, &a.SizeBytes, &a.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

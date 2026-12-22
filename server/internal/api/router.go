@@ -55,6 +55,9 @@ func NewRouter(cfg *config.Config, repo *storage.Repository, logger *zap.Logger,
 		r.Post("/session-files", sessionFileHandler.Create)
 		r.Put("/session-files/{id}/parts/{n}", sessionFileHandler.Part)
 		r.Post("/session-files/{id}/commit", sessionFileHandler.Commit)
+		r.Post("/session-files/live", sessionFileHandler.CreateLive)
+		r.Put("/session-files/{id}/segments/{n}", sessionFileHandler.Segment)
+		r.Post("/session-files/{id}/finish", sessionFileHandler.Finish)
 
 		// Query handlers
 		queryHandler := handlers.NewQueryHandler(repo, logger)

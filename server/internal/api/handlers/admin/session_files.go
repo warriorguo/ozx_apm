@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -24,7 +25,7 @@ type SessionFileService interface {
 	List(ctx context.Context, f models.SessionFileFilter) ([]models.SessionFile, error)
 	Availability(ctx context.Context, sessionIDs []string) ([]models.SessionFileAvailability, error)
 	Get(ctx context.Context, uploadID string) (*models.SessionFile, error)
-	Open(ctx context.Context, f models.SessionFile) (io.ReadCloser, int64, error)
+	Open(ctx context.Context, f models.SessionFile) (*sessionfiles.Download, error)
 }
 
 // SessionFilesHandler serves the recordings of development builds (APM-13)
@@ -37,6 +38,10 @@ type SessionFileService interface {
 //	GET  /api/session-files/download   the zip: ?upload_id= with the token, or the link's &expires=&sig=
 //	GET  /api/session-files/available  which of the sessions have a recording (no token):
 //	                                   ?session_id=a&session_id=b (ids, sizes, times only)
+//
+// A recording still being made, or cut short by a kill, has the status
+// "recording" (APM-28): it is listed and downloaded like a complete one, up to
+// the last segment the device sent (updated_at); X-Apm-Status tells which.
 //
 // The token is session_files.admin_token (OZX_ADMIN_SESSIONFILES_TOKEN,
 // "Authorization: Bearer"); without it every endpoint but "available"
@@ -114,9 +119,9 @@ func sessionFileFilter(q url.Values) (models.SessionFileFilter, string) {
 		}
 	}
 	switch f.Status {
-	case "", "all", models.SessionFileComplete, models.SessionFileUploading, models.SessionFileFailed:
+	case "", "all", models.SessionFileComplete, models.SessionFileRecording, models.SessionFileUploading, models.SessionFileFailed:
 	default:
-		return f, "status must be complete, uploading, failed or all"
+		return f, "status must be complete, recording, uploading, failed or all"
 	}
 	for _, s := range q["session_id"] {
 		for _, id := range strings.Split(s, ",") {
@@ -170,9 +175,18 @@ func (h *SessionFilesHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range files {
 		files[i].SessionJSON = "" // in the detail only
+		hideSegmentSHA(&files[i])
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writePrivacyJSON(w, http.StatusOK, map[string]interface{}{"session_files": files, "count": len(files)})
+}
+
+// hideSegmentSHA: until it is complete, a live recording's row holds its last
+// segment's SHA-256, which is not the download's (X-Apm-Sha256 is).
+func hideSegmentSHA(f *models.SessionFile) {
+	if f.Status == models.SessionFileRecording {
+		f.SHA256 = ""
+	}
 }
 
 // Detail handles GET /api/session-files/detail.
@@ -184,6 +198,7 @@ func (h *SessionFilesHandler) Detail(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	hideSegmentSHA(f)
 	w.Header().Set("Cache-Control", "no-store")
 	writePrivacyJSON(w, http.StatusOK, f)
 }
@@ -204,7 +219,7 @@ func (h *SessionFilesHandler) lookup(w http.ResponseWriter, r *http.Request, upl
 		return nil, false
 	}
 	if complete {
-		if f.Status != models.SessionFileComplete {
+		if f.Status != models.SessionFileComplete && f.Status != models.SessionFileRecording {
 			writePrivacyError(w, http.StatusConflict, "the upload is "+f.Status+", not complete")
 			return nil, false
 		}
@@ -316,24 +331,29 @@ func (h *SessionFilesHandler) Download(w http.ResponseWriter, r *http.Request) {
 	}
 	// A large archive over a slow link takes longer than the write timeout.
 	_ = http.NewResponseController(w).SetWriteDeadline(h.now().Add(h.DownloadTimeout))
-	rc, size, err := h.svc.Open(r.Context(), *f)
+	d, err := h.svc.Open(r.Context(), *f)
+	if errors.Is(err, sessionfiles.ErrNothingRecorded) {
+		writePrivacyError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		h.logger.Error("session files: open", zap.String("upload_id", f.UploadID), zap.Error(err))
 		writePrivacyError(w, http.StatusServiceUnavailable, "object store error, retry")
 		return
 	}
-	defer rc.Close()
+	defer d.Body.Close()
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+f.RecordingName+`.zip"`)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Apm-Sha256", f.SHA256)
+	w.Header().Set("X-Apm-Sha256", d.SHA256)
+	w.Header().Set("X-Apm-Status", d.Status)
 	w.Header().Set("X-Apm-Recording", f.RecordingName)
-	if size >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if d.Size >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(d.Size, 10))
 	}
 	w.WriteHeader(http.StatusOK)
-	n, err := io.Copy(w, rc)
+	n, err := io.Copy(w, d.Body)
 	if err != nil {
 		h.logger.Warn("session files: download interrupted", zap.String("upload_id", f.UploadID), zap.Int64("bytes", n), zap.Error(err))
 		return

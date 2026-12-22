@@ -458,6 +458,31 @@ func TestAPM13_IndexQueries(t *testing.T) {
 	must(t, repo.InsertSessionFile(ctx, row(b, "uploading", "d1", "s2", "abcdef99", now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour))))
 	must(t, repo.InsertSessionFile(ctx, row(c, "complete", "d2", "s3", "1234567", now.Add(-40*24*time.Hour), now.Add(-40*24*time.Hour))))
 
+	// APM-28: live recordings, one updated by a second segment, one cut short 10 days ago.
+	d := "dddddddddddddddddddddddddddddddd"
+	e := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	live := func(id string, segments uint32, created time.Time) models.SessionFile {
+		x := row(id, "recording", "d4", "s4", "beef0001", created, created)
+		x.Version = models.SessionFileStatusRank("recording")<<48 | uint64(segments)
+		x.PartCount = segments
+		return x
+	}
+	must(t, repo.InsertSessionFile(ctx, live(d, 2, now.Add(-time.Minute))))
+	must(t, repo.InsertSessionFile(ctx, live(d, 1, now.Add(-time.Minute))))
+	must(t, repo.InsertSessionFile(ctx, live(e, 5, now.Add(-10*24*time.Hour))))
+	if x, err := repo.GetSessionFile(ctx, d); err != nil || x == nil || x.PartCount != 2 {
+		t.Fatalf("live: the row with more segments wins: %+v %v", x, err)
+	}
+	if l, err := repo.ListSessionFiles(ctx, models.SessionFileFilter{GitCommit: "beef"}); err != nil || len(l) != 2 || l[0].UploadID != d {
+		t.Fatalf("live recordings are listed by default: %+v %v", l, err)
+	}
+	if l, err := repo.ListSessionFiles(ctx, models.SessionFileFilter{GitCommit: "beef", Status: "complete"}); err != nil || len(l) != 0 {
+		t.Fatalf("but not as complete: %+v %v", l, err)
+	}
+	if av, err := repo.SessionFileAvailability(ctx, []string{"s4"}); err != nil || len(av) != 2 || av[0].Status != "recording" {
+		t.Fatalf("live availability %+v %v", av, err)
+	}
+
 	f, err := repo.GetSessionFile(ctx, a)
 	if err != nil || f == nil || f.Status != "complete" {
 		t.Fatalf("get: %+v %v", f, err)
@@ -501,4 +526,125 @@ func TestAPM13_IndexQueries(t *testing.T) {
 	if !found {
 		t.Errorf("apm_session_files not among %v", tables)
 	}
+}
+
+// APM-28 on the real stores, over two replicas: a recording sent in segments,
+// downloaded while it is not complete, finished; another one cut short.
+func TestAPM28_LiveRecording(t *testing.T) {
+	e := setupAPM13(t)
+	key := map[string]string{"X-Apm-Upload-Key": apm13UploadKey, "Content-Type": "application/json"}
+	auth := map[string]string{"Authorization": "Bearer " + apm13Token}
+	files := apm13Session(200 << 10)
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	id := newID(t)
+	create := fmt.Sprintf(`{"upload_id":%q,"device_id":%q,"session_id":"live_s1","recording_name":%q,"build_type":"dev","git_commit":%q,"session_json":%q}`,
+		id, apm13Device, apm13Recording, apm13Commit, files["session.json"])
+	if w := serve(e.ingest[0], "POST", "/v1/session-files/live", []byte(create), key); w.Code != 200 {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	download := func(replica int) map[string]string {
+		w := serve(e.admin[replica], "GET", "/api/session-files/download?upload_id="+id, nil, auth)
+		if w.Code != 200 || w.Header().Get("X-Apm-Sha256") != hexSHA(w.Body.Bytes()) {
+			t.Fatalf("download: %d %v", w.Code, w.Header())
+		}
+		zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+		must(t, err)
+		out := map[string]string{}
+		for _, f := range zr.File {
+			rc, err := f.Open()
+			must(t, err)
+			b, err := io.ReadAll(rc)
+			must(t, err)
+			out[strings.TrimPrefix(f.Name, apm13Recording+"/")] = string(b)
+		}
+		return out
+	}
+	const rounds = 12
+	sent := map[string]string{}
+	for n := 0; n < rounds; n++ {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for _, name := range names {
+			c := files[name]
+			from, to := len(c)*n/rounds, len(c)*(n+1)/rounds
+			if name == "session.json" {
+				from, to = 0, len(c)
+				if n > 0 {
+					continue
+				}
+			}
+			w, err := zw.Create(fmt.Sprintf("%d/%s/%s", from, apm13Recording, name))
+			must(t, err)
+			io.WriteString(w, c[from:to])
+			sent[name] += c[from:to]
+		}
+		must(t, zw.Close())
+		h := map[string]string{"X-Apm-Upload-Key": apm13UploadKey, "X-Apm-Device-Id": apm13Device, "X-Apm-Part-Sha256": hexSHA(buf.Bytes())}
+		for i := 0; i < 2; i++ { // the second: a repeated request on the other replica
+			if w := serve(e.ingest[(n+i)%2], "PUT", fmt.Sprintf("/v1/session-files/%s/segments/%d", id, n), buf.Bytes(), h); w.Code != 200 ||
+				!strings.Contains(w.Body.String(), fmt.Sprintf(`"next_segment":%d`, n+1)) {
+				t.Fatalf("segment %d: %d %s", n, w.Code, w.Body)
+			}
+		}
+		if n%4 == 0 {
+			got := download(n / 4 % 2)
+			for name, c := range sent {
+				if got[name] != c {
+					t.Fatalf("after segment %d: %s has %d bytes, want %d", n, name, len(got[name]), len(c))
+				}
+			}
+		}
+	}
+	list := func(q string) string {
+		w := serve(e.admin[0], "GET", "/api/session-files?git_commit=6116e2e"+q, nil, auth)
+		if w.Code != 200 {
+			t.Fatalf("list: %d %s", w.Code, w.Body)
+		}
+		return w.Body.String()
+	}
+	if l := list(""); strings.Count(l, `"upload_id"`) != 1 || !strings.Contains(l, `"status":"recording"`) {
+		t.Fatalf("one record, recording: %s", l)
+	}
+	var manifest []string
+	for _, name := range names {
+		manifest = append(manifest, fmt.Sprintf(`{"path":%q,"size":%d,"sha256":%q}`, apm13Recording+"/"+name, len(files[name]), hexSHA([]byte(files[name]))))
+	}
+	body := fmt.Sprintf(`{"device_id":%q,"files":[%s]}`, apm13Device, strings.Join(manifest, ","))
+	for i := 0; i < 2; i++ {
+		if w := serve(e.ingest[i], "POST", "/v1/session-files/"+id+"/finish", []byte(body), key); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"complete"`) {
+			t.Fatalf("finish: %d %s", w.Code, w.Body)
+		}
+	}
+	if l := list("&status=complete"); strings.Count(l, `"upload_id"`) != 1 {
+		t.Fatalf("one record, complete: %s", l)
+	}
+	got := download(1)
+	if len(got) != len(files) {
+		t.Fatalf("%d files, want %d", len(got), len(files))
+	}
+	for name, c := range files {
+		if got[name] != c {
+			t.Fatalf("%s differs", name)
+		}
+	}
+	objs, err := e.s3.ListAll(context.Background(), e.cfg.S3.Prefix, 1000)
+	if err != nil || len(objs) != 2 { // the archive and the marker
+		t.Fatalf("objects left: %+v %v", objs, err)
+	}
+	// Deleted with the device.
+	if res := e.services[0].Purge(context.Background(), "device_id", apm13Device); res.UploadsBefore != 1 || res.UploadsAfter != 0 || res.Error != "" {
+		t.Fatalf("purge %+v", res)
+	}
+}
+
+func newID(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 16)
+	_, err := rand.Read(b)
+	must(t, err)
+	return hex.EncodeToString(b)
 }

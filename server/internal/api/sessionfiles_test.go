@@ -226,3 +226,61 @@ func TestSessionFiles_NotConfigured(t *testing.T) {
 		t.Fatalf("available: %d %s", rec.Code, rec.Body)
 	}
 }
+
+// APM-28 through both routers: segments, the download of an unfinished
+// recording, finish.
+func TestSessionFiles_LiveRecording(t *testing.T) {
+	e := newSFEnv(t, true)
+	id := strings.Repeat("28", 16)
+	key := map[string]string{"X-Apm-Upload-Key": testUploadKey}
+	auth := map[string]string{"Authorization": "Bearer " + testAdminToken}
+	seg := func(offset, content string) []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, _ := zw.Create(offset + "/" + testRecording + "/session.json")
+		w.Write([]byte(content))
+		zw.Close()
+		return buf.Bytes()
+	}
+	put := func(n string, data []byte) *httptest.ResponseRecorder {
+		return do(t, e.ingest, "PUT", "/v1/session-files/"+id+"/segments/"+n, data,
+			map[string]string{"X-Apm-Upload-Key": testUploadKey, "X-Apm-Device-Id": testDeviceID, "X-Apm-Part-Sha256": sha(data)})
+	}
+	create := []byte(`{"upload_id":"` + id + `","device_id":"` + testDeviceID + `","recording_name":"` + testRecording + `","build_type":"dev"}`)
+	if w := do(t, e.ingest, "POST", "/v1/session-files/live", create, nil); w.Code != 401 {
+		t.Fatalf("without the key: %d", w.Code)
+	}
+	if w := do(t, e.ingest, "POST", "/v1/session-files/live", create, key); w.Code != 200 || !strings.Contains(w.Body.String(), `"next_segment":0`) {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if w := put("0", seg("0", `{"a":`)); w.Code != 200 || !strings.Contains(w.Body.String(), `"next_segment":1`) {
+		t.Fatalf("segment 0: %d %s", w.Code, w.Body)
+	}
+	if w := put("7", seg("0", "x")); w.Code != 409 || !strings.Contains(w.Body.String(), `"next_segment":1`) {
+		t.Fatalf("out of step: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, e.admin, "GET", "/api/session-files", nil, auth); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"recording"`) {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	w := do(t, e.admin, "GET", "/api/session-files/download?upload_id="+id, nil, auth)
+	if w.Code != 200 || w.Header().Get("X-Apm-Status") != "recording" || w.Header().Get("X-Apm-Sha256") != sha(w.Body.Bytes()) {
+		t.Fatalf("download: %d %v", w.Code, w.Header())
+	}
+	if w := put("1", seg("5", `1}`)); w.Code != 200 {
+		t.Fatalf("segment 1: %d %s", w.Code, w.Body)
+	}
+	finish := func(content string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]interface{}{"device_id": testDeviceID, "files": []map[string]interface{}{
+			{"path": testRecording + "/session.json", "size": len(content), "sha256": sha([]byte(content))}}})
+		return do(t, e.ingest, "POST", "/v1/session-files/"+id+"/finish", body, key)
+	}
+	if w := finish(`{"a":2}`); w.Code != 409 || !strings.Contains(w.Body.String(), `"resend":["`+testRecording+`/session.json"]`) {
+		t.Fatalf("finish with a difference: %d %s", w.Code, w.Body)
+	}
+	if w := finish(`{"a":1}`); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"complete"`) {
+		t.Fatalf("finish: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, e.admin, "GET", "/api/session-files/download?upload_id="+id, nil, auth); w.Code != 200 || w.Header().Get("X-Apm-Status") != "complete" {
+		t.Fatalf("download: %d %v", w.Code, w.Header())
+	}
+}

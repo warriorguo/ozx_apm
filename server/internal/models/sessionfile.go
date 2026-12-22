@@ -10,6 +10,7 @@ import "time"
 // Upload states.
 const (
 	SessionFileUploading = "uploading" // created; parts arrive
+	SessionFileRecording = "recording" // live (APM-28): still recorded, or cut short; downloadable up to the last segment
 	SessionFileFailed    = "failed"    // the commit found the archive wrong (checksum, structure)
 	SessionFileComplete  = "complete"  // assembled, verified, downloadable
 )
@@ -19,7 +20,7 @@ const (
 // them (it is the high part of the row version).
 func SessionFileStatusRank(status string) uint64 {
 	switch status {
-	case SessionFileUploading:
+	case SessionFileUploading, SessionFileRecording:
 		return 1
 	case SessionFileFailed:
 		return 2
@@ -85,7 +86,7 @@ type SessionFileFilter struct {
 	DeviceID      string
 	SessionIDs    []string
 	RecordingName string
-	Status        string // "" = complete; "all"
+	Status        string // "" = downloadable (complete, recording); "all"
 	StartTime     time.Time
 	EndTime       time.Time
 	Limit         int
@@ -96,6 +97,7 @@ type SessionFileFilter struct {
 type SessionFileAvailability struct {
 	SessionID string    `json:"session_id"`
 	UploadID  string    `json:"upload_id"`
+	Status    string    `json:"status"` // complete or recording
 	SizeBytes uint64    `json:"size_bytes"`
 	CreatedAt time.Time `json:"created_at"`
 }

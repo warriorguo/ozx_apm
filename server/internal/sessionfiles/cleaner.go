@@ -18,8 +18,9 @@ import (
 // configured:
 //
 //  1. deletes the uploads past expires_at (complete or not) and the uploads
-//     never committed within Incomplete: their objects first (the archive,
-//     the parts), then their index rows (ALTER DELETE). A failure leaves the
+//     never committed within Incomplete (live recordings, also those cut
+//     short, are kept until expires_at): their objects first (the archive,
+//     the parts, the segments), then their index rows (ALTER DELETE). A failure leaves the
 //     row, so the next run tries again; nothing is ever unreferenced
 //     because of a failed run.
 //  2. once a day sweeps the bucket for what step 1 cannot see: part
@@ -114,18 +115,19 @@ func (s *Service) deleteObjects(ctx context.Context, files []models.SessionFile)
 				return done, fmt.Errorf("delete %s: %w", f.UploadID, err)
 			}
 		}
-		prefix := s.TmpPrefix(f.UploadID)
-		for i := 0; i < 20; i++ {
-			objs, _, err := s.obj.ListObjects(ctx, prefix, "", 1000)
-			if err != nil {
-				return done, fmt.Errorf("list parts of %s: %w", f.UploadID, err)
-			}
-			if len(objs) == 0 {
-				break
-			}
-			for _, o := range objs {
-				if err := s.obj.DeleteObject(ctx, o.Key); err != nil {
-					return done, fmt.Errorf("delete part of %s: %w", f.UploadID, err)
+		for _, prefix := range []string{s.TmpPrefix(f.UploadID), s.LivePrefix(f.UploadID)} {
+			for i := 0; i < 20; i++ {
+				objs, _, err := s.obj.ListObjects(ctx, prefix, "", 1000)
+				if err != nil {
+					return done, fmt.Errorf("list parts of %s: %w", f.UploadID, err)
+				}
+				if len(objs) == 0 {
+					break
+				}
+				for _, o := range objs {
+					if err := s.obj.DeleteObject(ctx, o.Key); err != nil {
+						return done, fmt.Errorf("delete part of %s: %w", f.UploadID, err)
+					}
 				}
 			}
 		}
@@ -183,6 +185,30 @@ func (s *Service) SweepOnce(ctx context.Context) (int, error) {
 			return true, nil // no row refers to it any more, or it is expired
 		}
 		return false, nil // complete, or a commit in progress (step 1 handles abandoned uploads)
+	})
+	deleted += n
+	if err != nil {
+		return deleted, err
+	}
+	// Segments: kept while their recording is not complete. The keys of one
+	// recording follow each other: one row read each.
+	lastID, keep := "", false
+	n, err = s.sweep(ctx, s.cfg.Prefix+"live/", func(key string, modified time.Time) (bool, error) {
+		if !modified.Before(cutoff) {
+			return false, nil
+		}
+		id, _, _ := strings.Cut(strings.TrimPrefix(key, s.cfg.Prefix+"live/"), "/")
+		if !ValidUploadID(id) {
+			return false, nil // not ours
+		}
+		if id != lastID {
+			f, err := s.store.GetSessionFile(ctx, id)
+			if err != nil {
+				return false, err
+			}
+			lastID, keep = id, f != nil && f.Status == models.SessionFileRecording && f.ExpiresAt.After(now)
+		}
+		return !keep, nil
 	})
 	return deleted + n, err
 }

@@ -22,6 +22,12 @@ import (
 //	PUT  /v1/session-files/{id}/parts/{n}    part n (raw bytes; X-Apm-Part-Sha256, X-Apm-Device-Id)
 //	POST /v1/session-files/{id}/commit       join and verify (JSON sessionfiles.CommitRequest)
 //
+// A recording still being made (APM-28):
+//
+//	POST /v1/session-files/live              create or resume (JSON sessionfiles.CreateRequest without size and parts)
+//	PUT  /v1/session-files/{id}/segments/{n} what was written since segment n-1 (zip; the headers of a part)
+//	POST /v1/session-files/{id}/finish       complete: verify every file (JSON sessionfiles.FinishRequest)
+//
 // Authentication: the ingest app key when auth is enabled (middleware.Auth,
 // as for /v1/events) and always the upload key, X-Apm-Upload-Key, compared
 // in constant time with session_files.upload_key
@@ -68,6 +74,9 @@ type sessionFileError struct {
 	RejectCode string `json:"reject_code,omitempty"`
 	Missing    []int  `json:"missing,omitempty"`
 	Retry      bool   `json:"retry,omitempty"`
+	// Live recordings (APM-28).
+	NextSegment *int     `json:"next_segment,omitempty"`
+	Resend      []string `json:"resend,omitempty"`
 }
 
 func writeSessionFileJSON(w http.ResponseWriter, status int, v interface{}) {
@@ -87,7 +96,7 @@ func (h *SessionFileHandler) writeError(w http.ResponseWriter, err error) {
 		w.Header().Set("Retry-After", strconv.Itoa(e.RetryAfter))
 	}
 	writeSessionFileJSON(w, e.Status, sessionFileError{Error: e.Message, RejectCode: e.RejectCode, Missing: e.Missing,
-		Retry: e.RejectCode == "" && e.Status >= 500})
+		Retry: e.RejectCode == "" && e.Status >= 500, NextSegment: e.NextSegment, Resend: e.Resend})
 }
 
 // authorize: 503 (kept on the device, retried in an hour) while the feature
@@ -189,6 +198,67 @@ func (h *SessionFileHandler) Commit(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Now().Add(h.CommitTimeout))
 	state, err := h.svc.Commit(r.Context(), chi.URLParam(r, "id"), req)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeSessionFileJSON(w, http.StatusOK, state)
+}
+
+// CreateLive handles POST /v1/session-files/live.
+func (h *SessionFileHandler) CreateLive(w http.ResponseWriter, r *http.Request) {
+	if !h.authorize(w, r) {
+		return
+	}
+	var req sessionfiles.CreateRequest
+	if err := readJSONBody(r, sessionfiles.MaxCreateBody, &req); err != nil {
+		h.writeError(w, err)
+		return
+	}
+	state, err := h.svc.CreateLive(r.Context(), req)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeSessionFileJSON(w, http.StatusOK, state)
+}
+
+// Segment handles PUT /v1/session-files/{id}/segments/{n}.
+func (h *SessionFileHandler) Segment(w http.ResponseWriter, r *http.Request) {
+	if !h.authorize(w, r) {
+		return
+	}
+	n, err := strconv.Atoi(chi.URLParam(r, "n"))
+	if err != nil || n < 0 {
+		h.writeError(w, &sessionfiles.Error{Status: http.StatusBadRequest, RejectCode: "invalid_request", Message: "invalid segment number"})
+		return
+	}
+	// As for a part: a slow phone network.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(h.PartReadTimeout))
+	_ = rc.SetWriteDeadline(time.Now().Add(h.PartReadTimeout + 30*time.Second))
+	state, err := h.svc.PutSegment(r.Context(), chi.URLParam(r, "id"), n, r.Header.Get(DeviceIDHeader), r.Header.Get(PartSHA256Header), r.Body)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeSessionFileJSON(w, http.StatusOK, state)
+}
+
+// Finish handles POST /v1/session-files/{id}/finish.
+func (h *SessionFileHandler) Finish(w http.ResponseWriter, r *http.Request) {
+	if !h.authorize(w, r) {
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(h.PartReadTimeout))
+	_ = rc.SetWriteDeadline(time.Now().Add(h.CommitTimeout))
+	var req sessionfiles.FinishRequest
+	if err := readJSONBody(r, sessionfiles.MaxFinishBody, &req); err != nil {
+		h.writeError(w, err)
+		return
+	}
+	state, err := h.svc.Finish(r.Context(), chi.URLParam(r, "id"), req)
 	if err != nil {
 		h.writeError(w, err)
 		return

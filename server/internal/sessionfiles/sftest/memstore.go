@@ -84,7 +84,7 @@ func (s *MemStore) ListSessionFiles(ctx context.Context, f models.SessionFileFil
 		if f.GitCommit != "" && !strings.HasPrefix(strings.ToLower(x.GitCommit), strings.ToLower(f.GitCommit)) {
 			return false
 		}
-		if f.Status == "" && x.Status != models.SessionFileComplete {
+		if f.Status == "" && !downloadable(x) {
 			return false
 		}
 		return f.DeviceID == "" || f.DeviceID == x.DeviceID
@@ -115,7 +115,7 @@ func (s *MemStore) SessionFilesToExpire(ctx context.Context, now, stale time.Tim
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := s.sorted(func(f models.SessionFile) bool {
-		return !f.ExpiresAt.After(now) || (f.Status != models.SessionFileComplete && f.CreatedAt.Before(stale))
+		return !f.ExpiresAt.After(now) || (!downloadable(f) && f.CreatedAt.Before(stale))
 	})
 	if len(out) > limit {
 		out = out[:limit]
@@ -170,11 +170,15 @@ func (s *MemStore) SessionFileAvailability(ctx context.Context, ids []string) ([
 	files, _ := s.SessionFilesOfSessions(ctx, ids)
 	out := []models.SessionFileAvailability{}
 	for _, f := range files {
-		if f.Status == models.SessionFileComplete {
-			out = append(out, models.SessionFileAvailability{SessionID: f.SessionID, UploadID: f.UploadID, SizeBytes: f.SizeBytes, CreatedAt: f.CreatedAt})
+		if downloadable(f) {
+			out = append(out, models.SessionFileAvailability{SessionID: f.SessionID, UploadID: f.UploadID, Status: f.Status, SizeBytes: f.SizeBytes, CreatedAt: f.CreatedAt})
 		}
 	}
 	return out, nil
+}
+
+func downloadable(f models.SessionFile) bool {
+	return f.Status == models.SessionFileComplete || f.Status == models.SessionFileRecording
 }
 
 // ErrStore is a storage failure.
