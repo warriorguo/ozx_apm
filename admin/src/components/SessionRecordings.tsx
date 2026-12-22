@@ -52,7 +52,7 @@ export function SessionRecordings({ sessionId }: { sessionId: string }) {
           className="px-2 py-0.5 text-xs rounded bg-emerald-100 text-emerald-800 hover:bg-emerald-200"
           title="The AiTelemetry session directory this development build recorded (download needs the session files token)"
         >
-          Recording ({formatBytes(r.size_bytes)})
+          Recording ({formatBytes(r.size_bytes)}{r.status === 'recording' ? ', not complete' : ''})
         </Link>
       ))}
     </span>

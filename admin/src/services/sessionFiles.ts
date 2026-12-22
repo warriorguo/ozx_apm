@@ -12,7 +12,8 @@ import type { AxiosError } from 'axios'
 
 export interface SessionFile {
   upload_id: string
-  status: 'uploading' | 'complete' | 'failed'
+  // recording (APM-28): sent while it is made; downloadable up to updated_at.
+  status: 'uploading' | 'recording' | 'complete' | 'failed'
   created_at: string
   updated_at: string
   expires_at: string
@@ -65,6 +66,7 @@ export interface SessionFileFilter {
 export interface SessionFileAvailability {
   session_id: string
   upload_id: string
+  status?: 'recording' | 'complete'
   size_bytes: number
   created_at: string
 }

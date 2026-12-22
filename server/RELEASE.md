@@ -5605,3 +5605,130 @@ Device: `/tmp/claude-501/apm13/DEVICE_PLAN.md`.
   permissions), OZX-1281's side (recording in dev builds, `apmSessionId`, the
   dev build script injecting the key), verify-ticket on a downloaded recording
   (its inputs are the files ai_trace.py read), iOS.
+
+## APM-28: session files of a recording still being made (incremental upload; no schema change)
+
+Deploy order: **server (apps 36 and 38 together), the admin UI, then
+development builds that call `ApmSessionFiles.Sync`.** An SDK with this change
+against an older server gets 404 for `/v1/session-files/live` and tries again
+with backoff.
+
+APM-13 uploads a recording when it is complete, so a game killed in the middle
+and never started again left nothing. Now the game calls
+`ApmSessionFiles.Sync(directory)` while it records, and the server has the
+directory up to the last call that got through, as **one** record.
+
+### Protocol
+
+| Step | Request | Answer |
+|---|---|---|
+| create / resume | `POST /v1/session-files/live`: the create request of APM-13 without size, checksum and parts | `{"status":"recording","next_segment":n}` |
+| segment | `PUT /v1/session-files/{id}/segments/{n}`, the headers of a part; body: a zip whose entries are `<offset>/<recording>/<path>` and hold the file's bytes from that offset (0 replaces the file) | the same; 409 `{"next_segment":n}` when out of step |
+| finish | `POST /v1/session-files/{id}/finish` `{"device_id","files":[{"path","size","sha256"}]}`: all files of the complete directory | `{"status":"complete"}`; 409 `{"resend":[paths]}` when files differ |
+
+- The index row is the authority: `part_count` segments accepted, `sha256` of
+  the last one (a repeated segment is recognised), `size_bytes` / `raw_bytes`
+  totals. The object is stored before the row that counts it. The row's version
+  is the number of segments, not a clock.
+- One recovery for every disagreement (409, 404, lost local state): the SDK
+  sends all files again from offset 0 as the next segments.
+- Finish joins the segments in memory, checks every file, drops files the
+  device no longer has, and stores the zip a whole upload would have given
+  (names, contents, file times). Then the segments are deleted.
+- `<prefix>live/<upload>/open` is written at create and removed only by a
+  deletion (or, a day after completion, by the sweep): a request that finds it
+  missing takes back what it wrote. So neither a privacy deletion during a
+  segment is undone, nor is a completed recording deleted by a late request on
+  another replica.
+- A device that goes on recording after a privacy deletion gets 404 and starts
+  the record again, from the whole directory (APM-13 does the same). To stop
+  it, deny consent or reset the device id on the device.
+- Limits: 4 MiB per segment, 32 MiB uncompressed and 5000 segments per
+  recording, 10000 files. Above: `too_large`; the SDK then uploads the directory
+  whole at `Upload`, as a **second** record (the first stays "recording").
+- Live recordings count for the uploads per device and day, not as open uploads.
+
+Storage: `<prefix>live/<upload>/<n>` and `open`. Deleted at finish, at `expires_at`, by a
+privacy deletion; the daily sweep removes segments without a live row.
+
+### Reading: what changes for clients of `/api/session-files`
+
+- The list **without** `status` now also returns `"status":"recording"` rows
+  (APM-13: complete only). `status=complete` gives the old list.
+- `/detail`, `/link`, `/download` work for them; the download joins the
+  segments on request (`X-Apm-Status: recording`, `X-Apm-Sha256` of exactly
+  these bytes). Their `sha256` is empty, `file_count` 0, `size_bytes` the sum
+  of the segments. 409 before the first segment.
+- `/available` returns them too, with `status`.
+- In progress or cut short cannot be told apart for certain: `updated_at` is
+  the last sign of life. The admin page says "in progress" within 30 minutes of
+  it and "cut short" after.
+- They are kept as long as complete ones (30 days), not `INCOMPLETE_DAYS`.
+
+### SDK
+
+- `Sync(directory)` marks the directory and returns the upload id. The worker
+  compares file sizes with what the server has and sends the difference, at
+  most `SessionFilePartBytes` (512 KB) per segment; calls during a request are
+  joined. `*.jsonl` is cut at its last line feed until `Upload`.
+- The segment and what it covers are on disk before it is sent, and the same
+  bytes are sent again after a kill. At the next launch the SDK sends what the
+  killed game had still written, but only `Upload` marks a recording complete.
+- `Upload` of a directory that was synced closes that record: this is saved, and
+  the directory copied into the SDK's (up to 32 MB), by the worker right after the
+  call and before any network check. From then on the game may delete its own.
+  `GetUploads()` shows `Recording` until it is done, so keep the directory a
+  moment (a copy of 1 MB: milliseconds; longer while a request is under way).
+- The network state is read again when it is older than 3 s, and at every `Sync`,
+  `Upload` and pause on the main thread.
+- The first `Sync` or `Upload` right after `Initialize` may wait for the worker to
+  read its state files (milliseconds; at most 2 s). Completed ones
+  are remembered on disk (the newest 100), so another `Upload` of the same
+  unchanged directory returns the same id.
+- Going to the background, frames stop and with them the start of requests:
+  `OnApplicationPause(true)`, and a `Sync` after it on the main thread, run the
+  request for up to 0.3 s (at once without a live recording).
+- As APM-13: dev and editor builds only (compiled out otherwise), Wi-Fi only by
+  default, technical consent (`Denied` deletes the segment and state files; a
+  later `Sync` starts a new record), the directory is never changed.
+- Only what is on disk is sent: OZX must flush its writers before `Sync`.
+
+Fixed on the way: `SessionArchive` stores empty files instead of deflating
+them. Mono's `DeflateStream` writes nothing for them, which strict readers
+refuse; this also affected whole uploads with an empty file.
+
+### Rollback
+
+No schema action. **An older server's cleaner deletes "recording" rows after 7
+days** (it takes them for abandoned uploads) and leaves their segments: after a
+permanent rollback delete `<prefix>live/` by hand. It also lists only complete
+recordings. This is why both apps are deployed together.
+
+### Verified
+
+- Server: unit tests with the race detector (protocol, lost answers, out of
+  step, differing files, refusals, limits, store failures, expiry, sweep, purge,
+  deletion during a segment, download during finish); segments written by the
+  SDK in the Unity Editor join to the SDK's whole zip of the same directory.
+- Integration on ClickHouse 26.1, 24.1 and 23.8 with SeaweedFS 4.48:
+  `TestAPM28_LiveRecording` (two replicas) and the whole suite.
+- SDK: EditMode on 2022.3.62f3, all tests.
+- End to end in Unity play mode against a local server: killed with SIGKILL in
+  room 9, all 9 rooms were on the server before any restart and `ai_trace.py`
+  read the download; after the restart the same record became complete; a
+  normal, a killed and a whole upload were identical to their directories.
+
+- A code review (another agent) found 9 problems, fixed with tests: `Upload`
+  during a backoff or right before quitting not saved; a late request of another
+  replica deleting a complete recording; a stale network state sending over
+  mobile data; `Upload` racing with a refusal; the rest of a recording lost when
+  the game deletes its directory before the Wi-Fi is back; a privacy deletion
+  undone by the first segment; a damaged segment file sent for ever; a stalled
+  request blocking its retry; a `Sync` before the directory exists being final.
+  Accepted: the first call may wait up to 2 s for the state files.
+
+### Not verified
+
+- A phone (none was attached): IL2CPP, the kill on Android, the 0.3 s when the
+  app goes to the background, the cost per frame while sending. iOS.
+- The admin page in a real browser. OZX's side (the calls, flushing).

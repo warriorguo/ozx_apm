@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
-import { SessionFiles, recordedAt } from './SessionFiles'
+import { SessionFiles, recordedAt, statusText } from './SessionFiles'
 import type { SessionFile } from '../services/sessionFiles'
 
 const sf = vi.hoisted(() => {
@@ -121,6 +121,21 @@ describe('Session files page (APM-13)', () => {
     fireEvent.click(screen.getByText('Download'))
     await waitFor(() => expect(assign).toHaveBeenCalledWith('/api/session-files/download?upload_id=x&expires=1&sig=s'))
     expect(sf.createDownloadLink).toHaveBeenCalledWith(file.upload_id, 'secret')
+  })
+
+  it('tells a recording in progress or cut short from a complete one; both download (APM-28)', async () => {
+    sf.setToken('t')
+    const live: SessionFile = { ...file, upload_id: 'a'.repeat(32), recording_name: 'live', status: 'recording', updated_at: new Date().toISOString(), sha256: '' }
+    const cut: SessionFile = { ...live, upload_id: 'b'.repeat(32), recording_name: 'cut', updated_at: '2026-10-20T16:00:05Z' }
+    const empty: SessionFile = { ...cut, upload_id: 'c'.repeat(32), recording_name: 'empty', part_count: 0 }
+    sf.listSessionFiles.mockResolvedValue({ session_files: [live, cut, empty, file], count: 4 })
+    renderAt('/session-files')
+    await screen.findByText('live')
+    expect(screen.getByText('in progress')).toBeInTheDocument()
+    expect(screen.getAllByText('cut short')).toHaveLength(2)
+    expect(screen.getAllByText(/^last data/)).toHaveLength(3)
+    expect(screen.getAllByText('Download')).toHaveLength(3)
+    expect(statusText(file, Date.now())).toBe('complete')
   })
 
   it('a wrong token asks again', async () => {

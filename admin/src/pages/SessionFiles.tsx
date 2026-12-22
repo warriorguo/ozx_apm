@@ -27,6 +27,16 @@ export function recordedAt(f: Pick<SessionFile, 'started_at' | 'created_at'>): s
   return f.created_at
 }
 
+// A live recording (APM-28) is sent while the game makes it. The server cannot
+// know whether it still goes on: after half an hour without news it was most
+// likely cut short (the game was killed and not started again).
+const LIVE_MS = 30 * 60 * 1000
+
+export function statusText(f: Pick<SessionFile, 'status' | 'updated_at'>, now: number): string {
+  if (f.status !== 'recording') return f.status
+  return now - Date.parse(f.updated_at) < LIVE_MS ? 'in progress' : 'cut short'
+}
+
 // Session files (APM-13): the AiTelemetry session directories development
 // builds uploaded, by git commit, build, device, time; a download is a zip of
 // SessionFolder/<session>/ for scripts/ai_trace.py and verify-ticket.
@@ -92,7 +102,8 @@ export function SessionFiles() {
           AiTelemetry session directories recorded by development builds (<span className="font-mono">ApmSessionFiles.Upload</span>).
           A download is a zip of <span className="font-mono">SessionFolder/&lt;session&gt;/</span>: unzip it and run{' '}
           <span className="font-mono">python3 scripts/ai_trace.py &lt;session&gt;</span>. They contain full game data: listing
-          and downloading need the session files token.
+          and downloading need the session files token. A recording that is not complete (in progress, or cut short by a
+          kill) downloads as far as the device sent it.
         </p>
         {!token || status === 401 ? (
           <form onSubmit={saveToken} className="flex items-end gap-2" aria-label="token">
@@ -129,8 +140,8 @@ export function SessionFiles() {
                   onChange={(e) => setForm({ ...form, [k]: e.target.value })}
                   className="block mt-1 border rounded px-2 py-1 w-full"
                 >
-                  <option value="">{k === 'status' ? 'complete' : 'any'}</option>
-                  {(k === 'status' ? ['uploading', 'failed', 'all'] : ['dev', 'editor']).map((o) => (
+                  <option value="">{k === 'status' ? 'complete or recording' : 'any'}</option>
+                  {(k === 'status' ? ['complete', 'recording', 'uploading', 'failed', 'all'] : ['dev', 'editor']).map((o) => (
                     <option key={o} value={o}>
                       {o}
                     </option>
@@ -203,19 +214,23 @@ export function SessionFiles() {
                     <td className="py-1 whitespace-nowrap">
                       {formatBytes(f.size_bytes)}
                       <div className="text-xs text-gray-500">
-                        {formatNumber(f.file_count)} files, {formatBytes(f.raw_bytes)}
+                        {f.status === 'recording' ? '' : `${formatNumber(f.file_count)} files, `}
+                        {formatBytes(f.raw_bytes)}
                       </div>
                     </td>
                     <td className="py-1">
-                      {f.status}
+                      {statusText(f, Date.now())}
+                      {f.status === 'recording' && (
+                        <div className="text-xs text-gray-500">last data {formatDateTime(f.updated_at)}</div>
+                      )}
                       {f.error && <div className="text-xs text-red-600">{f.error}</div>}
                     </td>
                     <td className="py-1">
-                      {f.status === 'complete' && (
+                      {(f.status === 'complete' || (f.status === 'recording' && f.part_count > 0)) && (
                         <button
                           onClick={() => download(f)}
                           className="px-2 py-0.5 text-xs rounded bg-emerald-100 text-emerald-800 hover:bg-emerald-200"
-                          title={`SHA-256 ${f.sha256}`}
+                          title={f.status === 'complete' ? `SHA-256 ${f.sha256}` : 'What the device has sent so far'}
                         >
                           Download
                         </button>

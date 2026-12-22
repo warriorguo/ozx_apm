@@ -31,6 +31,12 @@ describe('SessionRecordings (APM-13)', () => {
     expect(sf.getSessionFileAvailability).toHaveBeenCalledWith(['s1'])
   })
 
+  it('says when the recording is not complete (APM-28)', async () => {
+    sf.getSessionFileAvailability.mockResolvedValue([{ session_id: 's1', upload_id: 'u1', status: 'recording', size_bytes: 2048, created_at: '' }])
+    wrap(<SessionRecordings sessionId="s1" />)
+    expect(await screen.findByText('Recording (2 KB, not complete)')).toBeInTheDocument()
+  })
+
   it('shows nothing for a session without a recording', async () => {
     sf.getSessionFileAvailability.mockResolvedValue([{ session_id: 'other', upload_id: 'u', size_bytes: 1, created_at: '' }])
     wrap(<SessionRecordings sessionId="s1" />)

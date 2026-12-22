@@ -293,7 +293,7 @@ ApmClient.Event("loot.drop").Str("item", item).Str("src", "enemy").Bool("pin", f
   only counted and are not in the channel files. Details, the line format and
   what OZX must send: `server/RELEASE.md` (APM-10).
 
-### Session files of development builds (APM-13, for OZX-1281 and verify-ticket)
+### Session files of development builds (APM-13, APM-28; for OZX-1281 and verify-ticket)
 
 A development build uploads its AiTelemetry recordings (OZX's
 `SessionFolder/<session>/`: `session.json`, `level*.json`, the channel JSONL
@@ -309,10 +309,13 @@ ApmClient.Initialize(config);
 
 // When AiTelemetry starts a recording: tie it to the APM session (the admin links them).
 //   session.json += "apmSessionId": ApmClient.GetSessionId()
+// While it records: at every room change and in OnApplicationPause(true), after flushing the writers.
+// Sends only what was added; a game killed now and never started again leaves this much on the server.
+ApmSessionFiles.Sync(sessionDirectory, new SessionUploadOptions { GitCommit = BuildInfo.GitCommit });
 // After AiTelemetry.EndSession() (or at the next launch for a recording a kill cut short):
 string uploadId = ApmSessionFiles.Upload(sessionDirectory,
     new SessionUploadOptions { GitCommit = BuildInfo.GitCommit });  // null when not possible (logged)
-foreach (var u in ApmSessionFiles.GetUploads()) Debug.Log(u);       // Queued / Packed / Uploading / Done / Failed
+foreach (var u in ApmSessionFiles.GetUploads()) Debug.Log(u);       // Queued / Packed / Uploading / Recording / Done / Failed
 ```
 
 - **Development and editor builds only.** In a release player the uploader is
@@ -321,7 +324,14 @@ foreach (var u in ApmSessionFiles.GetUploads()) Debug.Log(u);       // Queued / 
   report the Editor or a Development Build and the build type `dev`/`editor`
   (`ApmConfig.BuildType = Dev` in a release player does not enable it); the
   server refuses any other build type.
-- Call it once the directory is complete: the SDK zips a copy on a background
+- `Sync` and `Upload` of one directory are one record: `Sync` returns the same
+  id every time (also after a restart), `Upload` then sends the rest, has the
+  server check every file's SHA-256 and marks that record complete. `Sync` only
+  marks the directory (no file is read on the calling thread); it does nothing
+  when nothing was added. Files must only grow or be written once; `*.jsonl` is
+  sent up to its last complete line until `Upload`. At most 32 MB uncompressed;
+  beyond that `Sync` returns null and `Upload` sends the directory whole.
+- Without `Sync`, call `Upload` once the directory is complete: the SDK zips a copy on a background
   thread and gives up (after 3 tries) if the directory keeps changing. It never
   changes or deletes the directory (AiTelemetry's own retention does).
 - Reliable like the event queue: the zip and its state wait on disk
@@ -639,11 +649,18 @@ Upload (ingest server, SDK): `POST /v1/session-files`, `PUT
 H="Authorization: Bearer $OZX_ADMIN_SESSIONFILES_TOKEN"
 # by git commit (prefix, at least 4 characters), newest first:
 curl -sS -H "$H" "http://<admin>/api/session-files?git_commit=6116e2e" | jq '.session_files[] | {upload_id, recording_name, git_commit, app_version, app_build, device_model, created_at, size_bytes}'
-# other filters: build, app_version, build_type, device_id, session_id, recording, status (complete|uploading|failed|all), start_time, end_time, limit
+# other filters: build, app_version, build_type, device_id, session_id, recording, status (complete|recording|uploading|failed|all; default: complete and recording), start_time, end_time, limit
 curl -sS -H "$H" -o rec.zip "http://<admin>/api/session-files/download?upload_id=$UPLOAD_ID"
 mkdir -p /tmp/rec && unzip -q rec.zip -d /tmp/rec        # -> /tmp/rec/<session>/session.json, *.jsonl, room*/
 python3 scripts/ai_trace.py /tmp/rec/<session>           # in the OZX repo
 ```
+
+A recording that is not complete has `"status":"recording"` (APM-28): still
+being made, or cut short by a kill; `updated_at` is when the device last sent
+something. It downloads as the directory up to then (`X-Apm-Status`,
+`X-Apm-Sha256` of these bytes). Use `status=complete` for finished ones only.
+Its upload: `POST /v1/session-files/live`, `PUT /v1/session-files/{id}/segments/{n}`,
+`POST /v1/session-files/{id}/finish`.
 
 - **GET /api/session-files/detail?upload_id=** - one upload with its session.json (token)
 - **POST /api/session-files/link** `{"upload_id":"..."}` - a download URL valid 5 minutes (token; what the admin UI uses)
