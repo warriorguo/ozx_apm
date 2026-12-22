@@ -1538,27 +1538,28 @@ namespace OzxApm.Core
 
         internal static SessionFileUploader SessionFileUploader => s_sessionFiles;
 
-        /// <summary>ApmSessionFiles.Upload (any thread).</summary>
-        internal static string EnqueueSessionFiles(string directory, SessionUploadOptions options)
+        /// <summary>ApmSessionFiles.Upload, or Sync (any thread).</summary>
+        internal static string EnqueueSessionFiles(string directory, SessionUploadOptions options, bool sync = false)
         {
+            string call = sync ? "ApmSessionFiles.Sync" : "ApmSessionFiles.Upload";
             try
             {
                 var client = _instance;
                 var uploader = s_sessionFiles;
                 if (!_isInitialized || ReferenceEquals(client, null) || uploader == null)
                 {
-                    Log(LogLevel.Warning, "ApmSessionFiles.Upload: not available (call Initialize first; development and editor builds only; " +
+                    Log(LogLevel.Warning, $"{call}: not available (call Initialize first; development and editor builds only; " +
                         "EnableSessionFileUpload, UploadInEditor in the Editor)");
                     return null;
                 }
                 if (string.IsNullOrEmpty(directory))
                 {
-                    Log(LogLevel.Warning, "ApmSessionFiles.Upload: no directory");
+                    Log(LogLevel.Warning, $"{call}: no directory");
                     return null;
                 }
                 if (client._config.GetConsent(ConsentCategory.Technical) == ConsentState.Denied)
                 {
-                    Log(LogLevel.Info, "ApmSessionFiles.Upload: technical consent denied; nothing queued");
+                    Log(LogLevel.Info, $"{call}: technical consent denied; nothing queued");
                     return null;
                 }
                 string commit = options?.GitCommit;
@@ -1579,6 +1580,8 @@ namespace OzxApm.Core
                     OsVersion = client._osVersion,
                     UnityVersion = client._unityVersion
                 };
+                if (sync)
+                    return uploader.Sync(directory, facts);
                 string id = uploader.Enqueue(directory, facts);
                 if (id != null)
                     Log(LogLevel.Info, $"Session files: {directory} queued (upload {id})");
@@ -1586,7 +1589,7 @@ namespace OzxApm.Core
             }
             catch (Exception ex)
             {
-                ReportInternalError("ApmSessionFiles.Upload", ex);
+                ReportInternalError(call, ex);
                 return null;
             }
         }
@@ -2168,7 +2171,7 @@ namespace OzxApm.Core
             try
             {
                 _sessionManager.OnApplicationPause(paused);
-                // Session files (APM-13): no new step in the background.
+                // Session files (APM-13): no new step in the background but a live recording's.
                 _sessionFiles?.OnPause(paused);
                 // The journal says whether a later kill hit the game in the foreground (APM-7).
                 _crash?.OnPause(paused);
@@ -2199,6 +2202,9 @@ namespace OzxApm.Core
                         long spentMs = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000 / System.Diagnostics.Stopwatch.Frequency;
                         _opsStorage.WaitIdle((int)Math.Max(20, PauseFlushTimeoutMs - spentMs));
                     }
+                    // After the flushes: the last of a live recording (APM-28; dev builds,
+                    // at once when there is none).
+                    _sessionFiles?.FlushLive(SessionFileUploader.PauseFlushMs);
                 }
                 else
                 {

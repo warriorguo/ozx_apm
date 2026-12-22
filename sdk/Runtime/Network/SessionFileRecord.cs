@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -17,7 +18,9 @@ namespace OzxApm.Network
         /// <summary>The server has it (complete); the local copy is deleted.</summary>
         Done,
         /// <summary>Given up (the reason is in Error); the local copy is deleted.</summary>
-        Failed
+        Failed,
+        /// <summary>A live recording (Sync): the server has it up to the last segment sent; not complete yet.</summary>
+        Recording
     }
 
     /// <summary>
@@ -60,6 +63,31 @@ namespace OzxApm.Network
         public string Acked = "";
         public int PackAttempts;
         public string Error;
+
+        // Live recordings (APM-28).
+        public bool Live;
+        /// <summary>Upload was called: the directory is complete.</summary>
+        public bool Closing;
+        /// <summary>The files are in the SDK's own copy (made at Upload): the game may delete its directory.</summary>
+        public bool Copied;
+        /// <summary>Segments the server has: the next one's number.</summary>
+        public int Segments;
+        /// <summary>Entry name -> bytes the server has.</summary>
+        public Dictionary<string, long> Sent = new Dictionary<string, long>();
+        /// <summary>The segment file being sent: entry name -> bytes the server has once it is accepted.</summary>
+        public Dictionary<string, long> Pending = new Dictionary<string, long>();
+        public string PendingSha;
+        public long PendingSize;
+        /// <summary>Not persisted.</summary>
+        public SessionFileUploader.LiveHandle Handle;
+
+        /// <summary>The same recording as an upload of the whole directory.</summary>
+        public SessionFileRecord ForWholeUpload(string id, long nowMs) => new SessionFileRecord
+        {
+            Id = id, Directory = Directory, Copied = Copied, Recording = Recording, State = SessionUploadState.Queued, CreatedAtMs = nowMs, DeviceId = DeviceId,
+            SessionId = SessionId, CurrentSession = CurrentSession, GitCommit = GitCommit, AppVersion = AppVersion, Build = Build, BuildType = BuildType,
+            Platform = Platform, DeviceModel = DeviceModel, OsVersion = OsVersion, UnityVersion = UnityVersion, PartBytes = PartBytes
+        };
 
         public int AckedCount
         {
@@ -128,7 +156,38 @@ namespace OzxApm.Network
             Put("acked", Acked);
             Put("packAttempts", PackAttempts.ToString(CultureInfo.InvariantCulture));
             Put("error", Error);
+            if (Copied)
+                Put("copied", "1");
+            if (Live)
+            {
+                Put("live", "1");
+                Put("closing", Closing ? "1" : "0");
+                Put("segments", Segments.ToString(CultureInfo.InvariantCulture));
+                Put("sent", Sizes(Sent));
+                Put("pending", Sizes(Pending));
+                Put("pendingSha", PendingSha);
+                Put("pendingSize", PendingSize.ToString(CultureInfo.InvariantCulture));
+            }
             return sb.ToString();
+        }
+
+        /// <summary>One "size name" per line (a name may hold anything but a line feed).</summary>
+        private static string Sizes(Dictionary<string, long> files)
+        {
+            var sb = new StringBuilder(files.Count * 48);
+            foreach (var kv in files)
+                sb.Append(kv.Value.ToString(CultureInfo.InvariantCulture)).Append(' ').Append(kv.Key).Append('\n');
+            return sb.ToString();
+        }
+
+        private static void ReadSizes(string text, Dictionary<string, long> files)
+        {
+            foreach (var line in text.Split('\n'))
+            {
+                int space = line.IndexOf(' ');
+                if (space > 0 && long.TryParse(line.Substring(0, space), NumberStyles.None, CultureInfo.InvariantCulture, out long size))
+                    files[line.Substring(space + 1)] = size;
+            }
         }
 
         public static SessionFileRecord Parse(string text)
@@ -171,6 +230,14 @@ namespace OzxApm.Network
                     case "acked": r.Acked = v; break;
                     case "packAttempts": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out r.PackAttempts); break;
                     case "error": r.Error = v; break;
+                    case "live": r.Live = v == "1"; break;
+                    case "copied": r.Copied = v == "1"; break;
+                    case "closing": r.Closing = v == "1"; break;
+                    case "segments": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out r.Segments); break;
+                    case "sent": ReadSizes(v, r.Sent); break;
+                    case "pending": ReadSizes(v, r.Pending); break;
+                    case "pendingSha": r.PendingSha = v; break;
+                    case "pendingSize": long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out r.PendingSize); break;
                 }
             }
             return string.IsNullOrEmpty(r.Id) ? null : r;

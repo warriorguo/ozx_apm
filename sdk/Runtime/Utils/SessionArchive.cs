@@ -40,6 +40,8 @@ namespace OzxApm.Utils
             public string FullPath;
             public string Name; // "<session>/<relative path>" with '/'
             public long Length;
+            /// <summary>Where the content starts in the file (a live recording's segment, APM-28).</summary>
+            public long Offset;
             public DateTime Modified;
         }
 
@@ -160,7 +162,9 @@ namespace OzxApm.Utils
                     {
                         Name = Encoding.UTF8.GetBytes(f.Name),
                         Offset = CheckedOffset(output.Position),
-                        Method = (ushort)(deflate ? 8 : 0)
+                        // An empty file is stored: Mono's DeflateStream writes nothing at all for
+                        // it, which is not a valid deflate stream (Go refuses it).
+                        Method = (ushort)(deflate && f.Length > 0 ? 8 : 0)
                     };
                     DosTime(f.Modified, out e.Time, out e.Date);
                     WriteLocalHeader(output, e);
@@ -169,9 +173,11 @@ namespace OzxApm.Utils
                     long remaining = f.Length;
                     using (var input = new FileStream(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, BufferSize))
                     {
+                        if (f.Offset > 0)
+                            input.Seek(f.Offset, SeekOrigin.Begin);
                         Stream sink = output;
                         DeflateStream deflater = null;
-                        if (deflate)
+                        if (e.Method == 8)
                         {
                             deflater = new DeflateStream(output, CompressionLevel.Fastest, true);
                             sink = deflater;

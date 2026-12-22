@@ -54,8 +54,10 @@ namespace OzxApm.Network
     /// part, state) is deleted when the server has it, when it is dropped, when
     /// technical consent is denied and when the device id is reset. The
     /// recording directory itself is the game's and never touched.
+    ///
+    /// Recordings still being made (APM-28): SessionFileLive.cs.
     /// </summary>
-    internal sealed class SessionFileUploader
+    internal sealed partial class SessionFileUploader
     {
         internal const string DirectoryName = "ozx_apm_sessionfiles";
         private const int MaxSessionJsonBytes = 64 * 1024;
@@ -82,6 +84,11 @@ namespace OzxApm.Network
         private volatile bool _hasWork;
         private volatile int _reachability = (int)NetworkReachability.ReachableViaLocalAreaNetwork;
         private float _nextReachabilityCheck;
+        private int _reachabilityAt; // Environment.TickCount
+        private volatile bool _reachabilityStale; // worker: wants a new value
+        private volatile bool _networkChanged;    // main thread: a new value came
+        private readonly HashSet<string> _networkWaits = new HashSet<string>(); // worker: waiting for the network only
+        private const int MaxReachabilityAgeMs = 3000;
         private readonly Dictionary<string, long> _notBefore = new Dictionary<string, long>(); // worker
         private readonly HashSet<string> _synced = new HashSet<string>(); // worker: created in this process
         private int _failures;
@@ -129,6 +136,7 @@ namespace OzxApm.Network
         {
             if (_thread != null)
                 return;
+            RefreshReachability();
             _thread = new Thread(Run) { IsBackground = true, Name = "OzxApm.SessionFiles" };
             try
             {
@@ -144,7 +152,33 @@ namespace OzxApm.Network
         /// <summary>Any thread. Queues a directory; returns its upload id, or null when refused.</summary>
         public string Enqueue(string directory, SessionUploadFacts facts)
         {
-            string full;
+            if (!TryRecordingPath(directory, out string full, out string name))
+                return null;
+            RefreshReachabilityOnMainThread();
+            string live = CloseLive(full, name);
+            if (live != null)
+            {
+                _hasWork = true;
+                _wake.Set();
+                return live;
+            }
+            var r = NewRecord(full, name, facts);
+            if (Interlocked.Increment(ref _pendingCount) > Math.Max(1, _config.MaxPendingSessionFiles))
+            {
+                Interlocked.Decrement(ref _pendingCount);
+                ApmClient.Log(LogLevel.Warning, $"Session files: {_config.MaxPendingSessionFiles} uploads are pending already; {directory} not queued");
+                return null;
+            }
+            lock (_lock)
+                _incoming.Add(r);
+            _hasWork = true;
+            _wake.Set();
+            return r.Id;
+        }
+
+        private static bool TryRecordingPath(string directory, out string full, out string name)
+        {
+            full = name = null;
             try
             {
                 full = Path.GetFullPath(directory).TrimEnd('/', '\\');
@@ -152,15 +186,20 @@ namespace OzxApm.Network
             catch (Exception ex)
             {
                 ApmClient.Log(LogLevel.Warning, $"Session files: invalid directory {directory}: {ex.Message}");
-                return null;
+                return false;
             }
-            string name = Path.GetFileName(full);
+            name = Path.GetFileName(full);
             if (!IsValidRecordingName(name))
             {
                 ApmClient.Log(LogLevel.Warning, $"Session files: '{name}' cannot be a session directory name (A-Z a-z 0-9 _ . -, 1-128, not starting with . or -)");
-                return null;
+                return false;
             }
-            var r = new SessionFileRecord
+            return true;
+        }
+
+        private SessionFileRecord NewRecord(string full, string name, SessionUploadFacts facts)
+        {
+            return new SessionFileRecord
             {
                 Id = Guid.NewGuid().ToString("N"),
                 Directory = full,
@@ -180,17 +219,6 @@ namespace OzxApm.Network
                 UnityVersion = facts.UnityVersion,
                 PartBytes = ClampPart(_config.SessionFilePartBytes)
             };
-            if (Interlocked.Increment(ref _pendingCount) > Math.Max(1, _config.MaxPendingSessionFiles))
-            {
-                Interlocked.Decrement(ref _pendingCount);
-                ApmClient.Log(LogLevel.Warning, $"Session files: {_config.MaxPendingSessionFiles} uploads are pending already; {directory} not queued");
-                return null;
-            }
-            lock (_lock)
-                _incoming.Add(r);
-            _hasWork = true;
-            _wake.Set();
-            return r.Id;
         }
 
         internal static bool IsValidRecordingName(string name)
@@ -234,18 +262,48 @@ namespace OzxApm.Network
         /// <summary>Main thread, every frame. No allocation.</summary>
         public void Update(float now, bool othersSending)
         {
-            if (_hasWork && now >= _nextReachabilityCheck)
+            if (_reachabilityStale || (_hasWork && now >= _nextReachabilityCheck))
             {
                 _nextReachabilityCheck = now + 1f;
-                _reachability = (int)Reachability();
+                RefreshReachability();
             }
             _http.Update(now, othersSending);
+        }
+
+        /// <summary>
+        /// Main thread. The value is only kept fresh while there is work; the
+        /// worker never trusts one older than MaxReachabilityAgeMs, so a phone that
+        /// left the Wi-Fi while a recording was idle sends nothing over mobile data.
+        /// </summary>
+        private void RefreshReachability()
+        {
+            int value = (int)Reachability();
+            bool news = value != _reachability || _reachabilityStale;
+            _reachability = value;
+            Volatile.Write(ref _reachabilityAt, Environment.TickCount);
+            _reachabilityStale = false;
+            if (!news)
+                return;
+            _networkChanged = true;
+            lock (_lock)
+            {
+                foreach (var h in _live)
+                    h.Waiting = false;
+            }
+            _wake.Set();
+        }
+
+        private void RefreshReachabilityOnMainThread()
+        {
+            if (Thread.CurrentThread.ManagedThreadId == _mainThreadId)
+                RefreshReachability();
         }
 
         /// <summary>Main thread: the app is paused / resumed.</summary>
         public void OnPause(bool paused)
         {
             _paused = paused;
+            RefreshReachability();
             if (!paused)
             {
                 _failures = 0;
@@ -302,7 +360,14 @@ namespace OzxApm.Network
             {
                 _buffer = new byte[SessionArchive.BufferSize];
                 Directory.CreateDirectory(_root);
-                LoadAll();
+                try
+                {
+                    LoadAll();
+                }
+                finally
+                {
+                    _loaded.Set();
+                }
                 while (!_stop)
                 {
                     if (_clearRequested)
@@ -311,6 +376,14 @@ namespace OzxApm.Network
                         continue;
                     }
                     TakeIncoming();
+                    SaveClosing();
+                    if (_networkChanged)
+                    {
+                        _networkChanged = false;
+                        foreach (var id in _networkWaits)
+                            _notBefore.Remove(id);
+                        _networkWaits.Clear();
+                    }
                     PublishSnapshot();
                     if (_records.Count == 0)
                     {
@@ -319,14 +392,17 @@ namespace OzxApm.Network
                         continue;
                     }
                     _hasWork = true;
-                    if (_paused || !_allowed())
+                    // In the background only live recordings go on (FlushLive).
+                    if (!_allowed() || (_paused && !AnyLiveToSend()))
                     {
                         _wake.WaitOne(5000);
                         continue;
                     }
-                    var r = NextReady(out long waitMs);
+                    var r = NextReady(_paused, out long waitMs, out bool idle);
                     if (r == null)
                     {
+                        if (idle)
+                            _hasWork = false; // only live recordings with nothing new
                         _wake.WaitOne((int)Math.Min(Math.Max(waitMs, 50), 60000));
                         continue;
                     }
@@ -346,6 +422,16 @@ namespace OzxApm.Network
                     }
                     AfterStep?.Invoke();
                 }
+                // Upload (or Clear) called just before the app quit.
+                if (_clearRequested)
+                {
+                    ClearAll();
+                }
+                else
+                {
+                    TakeIncoming();
+                    SaveClosing();
+                }
             }
             catch (Exception ex)
             {
@@ -363,6 +449,7 @@ namespace OzxApm.Network
         private void LoadAll()
         {
             var ids = new HashSet<string>();
+            var remembered = new List<SessionFileRecord>();
             foreach (var path in Directory.GetFiles(_root))
             {
                 string file = Path.GetFileName(path);
@@ -374,7 +461,13 @@ namespace OzxApm.Network
             foreach (var id in ids)
             {
                 var r = SessionFileRecord.Load(StatePath(id)) ?? SessionFileRecord.Load(StatePath(id) + ".tmp");
-                if (r == null || r.Id != id || r.State == SessionUploadState.Done || r.State == SessionUploadState.Failed)
+                if (r != null && r.Id == id && r.Live && LoadLive(r))
+                {
+                    if (r.State == SessionUploadState.Done)
+                        remembered.Add(r);
+                    continue;
+                }
+                if (r == null || r.Id != id || r.Live || r.State == SessionUploadState.Done || r.State == SessionUploadState.Failed)
                 {
                     DeleteFiles(id);
                     continue;
@@ -382,6 +475,7 @@ namespace OzxApm.Network
                 _records.Add(r);
                 Interlocked.Increment(ref _pendingCount);
             }
+            ForgetOldLive(remembered);
             // Files without a state (a crash between steps): not ours to keep.
             foreach (var path in Directory.GetFiles(_root))
             {
@@ -390,6 +484,12 @@ namespace OzxApm.Network
                 string id = dot > 0 ? file.Substring(0, dot) : file;
                 if (!ids.Contains(id))
                     TryDelete(path);
+            }
+            foreach (var path in Directory.GetDirectories(_root, "*" + CopySuffix))
+            {
+                string file = Path.GetFileName(path);
+                if (!ids.Contains(file.Substring(0, file.Length - CopySuffix.Length)))
+                    TryDeleteDirectory(path);
             }
             _records.Sort((a, b) => a.CreatedAtMs.CompareTo(b.CreatedAtMs));
         }
@@ -414,16 +514,61 @@ namespace OzxApm.Network
             }
         }
 
+        /// <summary>
+        /// Upload of a live recording is on disk at once, whatever keeps it from
+        /// being sent (backing off, background, consent, quitting): otherwise the
+        /// next launch would not know that it is complete.
+        /// </summary>
+        private void SaveClosing()
+        {
+            foreach (var r in _records)
+            {
+                if (!r.Live || r.Closing || !r.Handle.Closing)
+                    continue;
+                try
+                {
+                    r.Closing = true;
+                    r.Save(StatePath(r.Id));
+                }
+                catch (Exception ex)
+                {
+                    r.Closing = false; // tried again with the next step
+                    _lastError = ex.Message;
+                    ApmClient.Log(LogLevel.Warning, $"Session files: {r.Recording}: {ex.Message}");
+                    continue;
+                }
+                if (_stop)
+                    continue; // quitting: the next launch copies it
+                try
+                {
+                    if (Directory.Exists(r.Directory))
+                        CopyDirectory(r);
+                }
+                catch (Exception ex)
+                {
+                    // Tried again with the next step.
+                    ApmClient.Log(LogLevel.Info, $"Session files: {r.Recording} not copied: {ex.Message}");
+                }
+            }
+        }
+
         private void ClearAll()
         {
             _clearRequested = false;
             lock (_lock)
             {
-                Interlocked.Add(ref _pendingCount, -(_incoming.Count + _records.Count));
+                int counted = 0;
+                foreach (var r in _incoming)
+                    counted += r.Live ? 0 : 1;
+                foreach (var r in _records)
+                    counted += r.Live ? 0 : 1;
+                Interlocked.Add(ref _pendingCount, -counted);
                 _incoming.Clear();
+                _live.Clear();
             }
             _records.Clear();
             _notBefore.Clear();
+            _networkWaits.Clear();
             _synced.Clear();
             try
             {
@@ -431,6 +576,8 @@ namespace OzxApm.Network
                 {
                     foreach (var path in Directory.GetFiles(_root))
                         TryDelete(path);
+                    foreach (var path in Directory.GetDirectories(_root, "*" + CopySuffix))
+                        TryDeleteDirectory(path);
                 }
             }
             catch (Exception ex)
@@ -461,23 +608,33 @@ namespace OzxApm.Network
         private static SessionUploadInfo Info(SessionFileRecord r) => new SessionUploadInfo
         {
             UploadId = r.Id, Directory = r.Directory, Recording = r.Recording, State = r.State, SizeBytes = r.Size,
-            PartsSent = r.AckedCount, PartCount = r.PartCount, Error = r.Error
+            PartsSent = r.Live ? r.Segments : r.AckedCount, PartCount = r.Live ? r.Segments + (r.PendingSha != null ? 1 : 0) : r.PartCount, Error = r.Error
         };
 
-        private SessionFileRecord NextReady(out long waitMs)
+        /// <summary>The next upload to work on: live recordings (small) before whole ones. idle: none has anything to do.</summary>
+        private SessionFileRecord NextReady(bool liveOnly, out long waitMs, out bool idle)
         {
             long now = NowMs();
             waitMs = 60000;
+            idle = true;
+            SessionFileRecord whole = null;
             foreach (var r in _records)
             {
+                if (r.Live && !r.Handle.HasWork)
+                    continue;
+                idle = false;
+                if (liveOnly && !r.Live)
+                    continue;
                 if (_notBefore.TryGetValue(r.Id, out long at) && at > now)
                 {
                     waitMs = Math.Min(waitMs, at - now);
                     continue;
                 }
-                return r;
+                if (r.Live)
+                    return r;
+                whole = whole ?? r;
             }
-            return null;
+            return whole;
         }
 
         private void Step(SessionFileRecord r)
@@ -486,6 +643,12 @@ namespace OzxApm.Network
             if (ageMs > (long)Math.Max(1, _config.SessionFileMaxAgeDays) * 86400000L)
             {
                 Finish(r, SessionUploadState.Failed, $"not uploaded within {_config.SessionFileMaxAgeDays} days");
+                return;
+            }
+            if (r.Live)
+            {
+                StepLive(r);
+                PublishSnapshot();
                 return;
             }
             switch (r.State)
@@ -517,15 +680,24 @@ namespace OzxApm.Network
 
         private bool NetworkReady(SessionFileRecord r)
         {
+            if (unchecked(Environment.TickCount - Volatile.Read(ref _reachabilityAt)) > MaxReachabilityAgeMs)
+            {
+                _networkWaits.Add(r.Id); // before the request: the main thread may answer at once
+                _notBefore[r.Id] = NowMs() + 1000;
+                _reachabilityStale = true;
+                return false;
+            }
             var reach = (NetworkReachability)_reachability;
             if (reach == NetworkReachability.NotReachable)
             {
-                _notBefore[r.Id] = NowMs() + 5000;
+                _networkWaits.Add(r.Id);
+                Wait(r, 5000);
                 return false;
             }
             if (_config.SessionFilesWifiOnly && reach != NetworkReachability.ReachableViaLocalAreaNetwork)
             {
-                _notBefore[r.Id] = NowMs() + 30000;
+                _networkWaits.Add(r.Id);
+                Wait(r, 30000);
                 return false;
             }
             return true;
@@ -535,18 +707,19 @@ namespace OzxApm.Network
 
         private void Pack(SessionFileRecord r)
         {
-            if (!Directory.Exists(r.Directory))
+            string directory = Source(r);
+            if (!Directory.Exists(directory))
             {
                 Finish(r, SessionUploadState.Failed, "the directory does not exist (any more)");
                 return;
             }
-            string sessionJson = Path.Combine(r.Directory, "session.json");
+            string sessionJson = Path.Combine(directory, "session.json");
             if (!File.Exists(sessionJson))
             {
                 Finish(r, SessionUploadState.Failed, "not an AiTelemetry session directory: no session.json");
                 return;
             }
-            var before = SessionArchive.Snapshot(r.Directory);
+            var before = SessionArchive.Snapshot(directory);
             long raw = 0;
             foreach (var f in before)
                 raw += f.Length;
@@ -577,19 +750,11 @@ namespace OzxApm.Network
                 Finish(r, SessionUploadState.Failed, $"the server would refuse the file name '{badName}' (no ':' or '\\', at most 512 bytes)");
                 return;
             }
-            if (string.IsNullOrEmpty(r.SessionId))
-            {
-                // The session the recording was made in, when OZX wrote it into
-                // session.json; else the session Upload was called in.
-                string apmSession = JsonField(File.ReadAllText(sessionJson), "apmSessionId");
-                r.SessionId = IsValidId(apmSession) ? apmSession : r.CurrentSession;
-            }
-            if (!IsValidId(r.SessionId))
-                r.SessionId = IsValidId(r.CurrentSession) ? r.CurrentSession : null; // the server accepts none rather than a bad one
+            ResolveSession(r, string.IsNullOrEmpty(r.SessionId) ? File.ReadAllText(sessionJson) : null);
 
             string tmp = ZipPath(r.Id) + ".tmp";
             var result = SessionArchive.Create(before, tmp, _buffer, Cancelled);
-            var after = SessionArchive.Snapshot(r.Directory);
+            var after = SessionArchive.Snapshot(directory);
             if (!SessionArchive.SameSnapshot(before, after))
             {
                 TryDelete(tmp);
@@ -615,7 +780,21 @@ namespace OzxApm.Network
             r.Acked = new string('0', r.PartCount);
             r.State = SessionUploadState.Packed;
             r.Save(StatePath(r.Id));
+            TryDeleteDirectory(CopyRoot(r.Id)); // the zip has it
             ApmClient.Log(LogLevel.Info, $"Session files: {r.Recording} zipped: {r.FileCount} files, {r.RawBytes} -> {r.Size} bytes ({(result.Deflated ? "deflate" : "stored")})");
+        }
+
+        private static void ResolveSession(SessionFileRecord r, string sessionJson)
+        {
+            if (string.IsNullOrEmpty(r.SessionId))
+            {
+                // The session the recording was made in, when OZX wrote it into
+                // session.json; else the session Upload was called in.
+                string apmSession = JsonField(sessionJson, "apmSessionId");
+                r.SessionId = IsValidId(apmSession) ? apmSession : r.CurrentSession;
+            }
+            if (!IsValidId(r.SessionId))
+                r.SessionId = IsValidId(r.CurrentSession) ? r.CurrentSession : null; // the server accepts none rather than a bad one
         }
 
         /// <summary>The first entry name the server's archive check refuses, or null.</summary>
@@ -704,23 +883,8 @@ namespace OzxApm.Network
             catch (IOException)
             {
             }
-            var sb = new StringBuilder(512 + sessionJson.Length);
-            sb.Append('{');
-            JsonPair(sb, "upload_id", r.Id);
-            JsonPair(sb, "device_id", r.DeviceId);
-            JsonPair(sb, "session_id", r.SessionId);
-            JsonPair(sb, "recording_name", r.Recording);
-            JsonPair(sb, "app_version", r.AppVersion);
-            JsonPair(sb, "build", r.Build);
-            JsonPair(sb, "build_type", r.BuildType);
-            JsonPair(sb, "platform", r.Platform);
-            JsonPair(sb, "device_model", r.DeviceModel);
-            JsonPair(sb, "os_version", r.OsVersion);
-            JsonPair(sb, "unity_version", r.UnityVersion);
-            JsonPair(sb, "sdk_version", ApmClient.SdkVersion);
-            JsonPair(sb, "git_commit", r.GitCommit);
+            var sb = MetadataJson(r, sessionJson);
             JsonPair(sb, "sha256", r.Sha256);
-            JsonPair(sb, "session_json", sessionJson);
             sb.Append("\"size_bytes\":").Append(r.Size.ToString(CultureInfo.InvariantCulture));
             sb.Append(",\"part_bytes\":").Append(r.PartBytes.ToString(CultureInfo.InvariantCulture));
             sb.Append(",\"part_count\":").Append(r.PartCount.ToString(CultureInfo.InvariantCulture));
@@ -759,6 +923,28 @@ namespace OzxApm.Network
             r.State = SessionUploadState.Uploading;
             r.Save(StatePath(r.Id));
             _synced.Add(r.Id);
+        }
+
+        /// <summary>The create request up to what only a whole archive has; ends with a comma.</summary>
+        private static StringBuilder MetadataJson(SessionFileRecord r, string sessionJson)
+        {
+            var sb = new StringBuilder(512 + sessionJson.Length);
+            sb.Append('{');
+            JsonPair(sb, "upload_id", r.Id);
+            JsonPair(sb, "device_id", r.DeviceId);
+            JsonPair(sb, "session_id", r.SessionId);
+            JsonPair(sb, "recording_name", r.Recording);
+            JsonPair(sb, "app_version", r.AppVersion);
+            JsonPair(sb, "build", r.Build);
+            JsonPair(sb, "build_type", r.BuildType);
+            JsonPair(sb, "platform", r.Platform);
+            JsonPair(sb, "device_model", r.DeviceModel);
+            JsonPair(sb, "os_version", r.OsVersion);
+            JsonPair(sb, "unity_version", r.UnityVersion);
+            JsonPair(sb, "sdk_version", ApmClient.SdkVersion);
+            JsonPair(sb, "git_commit", r.GitCommit);
+            JsonPair(sb, "session_json", sessionJson);
+            return sb;
         }
 
         private void SendPart(SessionFileRecord r, int n)
@@ -808,11 +994,16 @@ namespace OzxApm.Network
             Interlocked.Add(ref _bytesSent, length);
             r.SetAcked(n);
             r.Save(StatePath(r.Id));
-            // Bandwidth: on average at most SessionFilesBytesPerSecond.
+            PaceAfter(length, start);
+        }
+
+        /// <summary>Bandwidth: on average at most SessionFilesBytesPerSecond.</summary>
+        private void PaceAfter(long length, long start)
+        {
             int bps = _config.SessionFilesBytesPerSecond;
             if (bps > 0)
             {
-                long wantMs = (long)length * 1000 / bps;
+                long wantMs = length * 1000 / bps;
                 long spent = NowMs() - start;
                 if (wantMs > spent)
                     Sleep((int)Math.Min(wantMs - spent, 60000));
@@ -896,12 +1087,13 @@ namespace OzxApm.Network
         private void Backoff(SessionFileRecord r, float retryAfterSeconds)
         {
             _failures++;
+            _networkWaits.Remove(r.Id);
             // Full jitter between 1 s and 5 s * 2^(n-1), at most an hour (as EventReporter;
             // not called: its type initializer creates profiler markers).
             double ceiling = Math.Min(3600.0, 5.0 * Math.Pow(2, Math.Min(_failures - 1, 20)));
             double delay = Math.Max(1.0, ceiling * _random.NextDouble());
             delay = Math.Max(delay, retryAfterSeconds);
-            _notBefore[r.Id] = NowMs() + (long)(delay * 1000);
+            Wait(r, (long)(delay * 1000));
         }
 
         /// <summary>Seconds from a Retry-After header (delta-seconds), at most an hour.</summary>
@@ -918,11 +1110,22 @@ namespace OzxApm.Network
         {
             r.State = state;
             r.Error = error;
-            if (_records.Remove(r))
+            r.Copied = false;
+            if (_records.Remove(r) && !r.Live)
                 Interlocked.Decrement(ref _pendingCount);
             _notBefore.Remove(r.Id);
             _synced.Remove(r.Id);
             DeleteFiles(r.Id);
+            if (r.Live)
+            {
+                r.Sent.Clear();
+                r.Pending.Clear();
+                r.PendingSha = null;
+                r.Handle.DoneBytes = r.RawBytes;
+                r.Handle.State = state;
+                if (state == SessionUploadState.Done)
+                    r.Save(StatePath(r.Id)); // remembered: uploading it again is not a second copy
+            }
             if (state == SessionUploadState.Done)
             {
                 Interlocked.Increment(ref _completed);
@@ -948,9 +1151,25 @@ namespace OzxApm.Network
             TryDelete(ZipPath(id));
             TryDelete(ZipPath(id) + ".tmp");
             TryDelete(PartPath(id));
+            TryDelete(SegmentPath(id));
+            TryDelete(SegmentPath(id) + ".tmp");
             TryDelete(SessionJsonPath(id));
             TryDelete(StatePath(id));
             TryDelete(StatePath(id) + ".tmp");
+            TryDeleteDirectory(CopyRoot(id));
+        }
+
+        private static void TryDeleteDirectory(string path)
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                    Directory.Delete(path, true);
+            }
+            catch (Exception)
+            {
+                // Left for the next launch's scan.
+            }
         }
 
         private static void TryDelete(string path)

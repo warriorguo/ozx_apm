@@ -231,6 +231,10 @@ namespace OzxApm.Tests
         public readonly List<KeyValuePair<Func<SessionHttpJob, bool>, Action<SessionHttpJob>>> Overrides =
             new List<KeyValuePair<Func<SessionHttpJob, bool>, Action<SessionHttpJob>>>();
         public int PartsAccepted;
+        /// <summary>Live recordings (APM-28): id -> accepted segments, and the files they join to.</summary>
+        public readonly Dictionary<string, List<byte[]>> Segments = new Dictionary<string, List<byte[]>>();
+        public readonly Dictionary<string, Dictionary<string, byte[]>> LiveFiles = new Dictionary<string, Dictionary<string, byte[]>>();
+        public readonly HashSet<string> Finished = new HashSet<string>();
         public int PartRequests;
 
         public static Action<SessionHttpJob> Answer(long status, string body, string retryAfter = null) => job =>
@@ -288,6 +292,80 @@ namespace OzxApm.Tests
             return slash < 0 ? path : path.Substring(0, slash);
         }
 
+        /// <summary>As the server's live.go.</summary>
+        private bool HandleLive(SessionHttpJob job)
+        {
+            string State(string i) => "{\"upload_id\":\"" + i + "\",\"status\":\"" + (Finished.Contains(i) ? "complete" : "recording") +
+                "\",\"next_segment\":" + Segments[i].Count + "}";
+            if (job.Url.EndsWith("/v1/session-files/live"))
+            {
+                string body = Encoding.UTF8.GetString(job.Body);
+                string id = SessionFileUploader.JsonField(body, "upload_id");
+                Created[id] = body;
+                if (!Segments.ContainsKey(id))
+                {
+                    Segments[id] = new List<byte[]>();
+                    LiveFiles[id] = new Dictionary<string, byte[]>();
+                }
+                Answer(200, State(id))(job);
+                return true;
+            }
+            bool finish = job.Url.EndsWith("/finish");
+            if (!finish && !job.Url.Contains("/segments/"))
+                return false;
+            string live = Id(job);
+            if (!Segments.ContainsKey(live))
+            {
+                Answer(404, "{\"error\":\"no such upload\"}")(job);
+                return true;
+            }
+            var files = LiveFiles[live];
+            if (finish)
+            {
+                string body = Encoding.UTF8.GetString(job.Body);
+                var named = System.Text.RegularExpressions.Regex.Matches(body, "\"path\":\"([^\"]*)\",\"sha256\":\"([0-9a-f]{64})\",\"size\":(\\d+)")
+                    .Cast<System.Text.RegularExpressions.Match>().ToList();
+                var differ = named.Where(m => !files.TryGetValue(m.Groups[1].Value, out var c) || c.Length != int.Parse(m.Groups[3].Value) ||
+                    SessionDirs.Sha(c) != m.Groups[2].Value).Select(m => "\"" + m.Groups[1].Value + "\"").ToList();
+                if (differ.Count > 0)
+                {
+                    Answer(409, "{\"error\":\"files differ\",\"resend\":[" + string.Join(",", differ) + "]}")(job);
+                    return true;
+                }
+                foreach (var gone in files.Keys.Except(named.Select(m => m.Groups[1].Value)).ToList())
+                    files.Remove(gone);
+                Finished.Add(live);
+                Answer(200, State(live))(job);
+                return true;
+            }
+            int n = int.Parse(job.Url.Substring(job.Url.LastIndexOf('/') + 1));
+            byte[] zip = File.ReadAllBytes(job.BodyFile);
+            var segments = Segments[live];
+            Assert.AreEqual(SessionDirs.Sha(zip), Header(job, "X-Apm-Part-Sha256"));
+            if (n == segments.Count - 1 && zip.SequenceEqual(segments[n]))
+            {
+                Answer(200, State(live))(job);
+                return true;
+            }
+            if (n != segments.Count)
+            {
+                Answer(409, "{\"error\":\"out of step\",\"next_segment\":" + segments.Count + "}")(job);
+                return true;
+            }
+            foreach (var kv in SessionDirs.Unzip(zip))
+            {
+                int slash = kv.Key.IndexOf('/');
+                int offset = int.Parse(kv.Key.Substring(0, slash));
+                string name = kv.Key.Substring(slash + 1);
+                byte[] had = offset == 0 ? new byte[0] : files[name];
+                Assert.AreEqual(offset, had.Length, "continues where the last segment ended: " + name);
+                files[name] = had.Concat(kv.Value).ToArray();
+            }
+            segments.Add(zip);
+            Answer(200, State(live))(job);
+            return true;
+        }
+
         private void Handle(SessionHttpJob job)
         {
             lock (Lock)
@@ -297,6 +375,8 @@ namespace OzxApm.Tests
                     Answer(401, "{\"error\":\"unauthorized: wrong upload key\"}")(job);
                     return;
                 }
+                if (HandleLive(job))
+                    return;
                 if (job.Method == "POST" && job.Url.EndsWith("/v1/session-files"))
                 {
                     string body = Encoding.UTF8.GetString(job.Body);
@@ -395,7 +475,7 @@ namespace OzxApm.Tests
     /// is real; the test thread plays the main thread.
     /// </summary>
     [TestFixture]
-    public class SessionFileUploaderTests
+    public partial class SessionFileUploaderTests
     {
         private string _root;
         private string Queue => Path.Combine(_root, SessionFileUploader.DirectoryName);
@@ -864,6 +944,7 @@ namespace OzxApm.Tests
             try
             {
                 Assert.IsNull(ApmSessionFiles.Upload(dir));
+                Assert.IsNull(ApmSessionFiles.Sync(dir));
                 Assert.IsNull(ApmSessionFiles.Upload(dir, new SessionUploadOptions { GitCommit = "abc" }));
                 Assert.IsEmpty(ApmSessionFiles.GetUploads());
                 Assert.IsFalse(ApmSessionFiles.IsAvailable);
