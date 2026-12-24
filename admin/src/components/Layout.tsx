@@ -6,6 +6,7 @@ const navItems = [
   { path: '/crashes', label: 'Crashes' },
   { path: '/exceptions', label: 'Exceptions' },
   { path: '/health', label: 'Health' },
+  { path: '/experiments', label: 'Experiments' },
   { path: '/memory', label: 'Memory' },
   { path: '/context', label: 'Context' },
   { path: '/custom', label: 'Custom' },

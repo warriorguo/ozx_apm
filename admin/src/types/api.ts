@@ -766,3 +766,30 @@ export interface FunnelResponse {
   groups: FunnelGroup[]
   truncated: boolean
 }
+
+// APM-29: the client config (ozx_release) an event was sent under
+export interface ClientConfigRequest {
+  version: string
+  env?: string
+  app_version: string
+  country?: string
+  arm: string[] // experiment:arm
+}
+
+export interface EffectiveClientConfig {
+  // source: '' = the config itself, else experiment:arm
+  features: { id: string; enabled: boolean; source: string }[]
+  overrides: { data_type: string; id: string; patch: unknown; source: string }[]
+  notes: string[]
+}
+
+export interface ClientConfigResponse {
+  status: 'ok' | 'ambiguous' | 'not_found' | 'not_configured'
+  version: number
+  env?: string
+  env_reported: boolean
+  envs?: string[]
+  published_at?: string
+  effective?: EffectiveClientConfig
+  config?: unknown
+}

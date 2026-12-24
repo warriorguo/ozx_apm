@@ -5,6 +5,7 @@ import { GlobalFilterBar } from '../components/FilterBar'
 import { Pagination } from '../components/Pagination'
 import { TimeSeriesChart } from '../components/TimeSeriesChart'
 import { BreadcrumbList } from '../components/BreadcrumbList'
+import { ClientConfigPanel } from '../components/ClientConfigPanel'
 import { IssueStatusControl } from '../components/IssueStatus'
 import { SessionRecordings, SessionRecordingsBatch } from '../components/SessionRecordings'
 import { useFilters } from '../hooks/useFilters'
@@ -495,6 +496,7 @@ export function OccurrenceCard({ occurrence: o }: { occurrence: ExceptionOccurre
       ) : (
         <p className="text-xs text-gray-400 mt-2">No game context.</p>
       )}
+      <ClientConfigPanel context={o.context} appVersion={o.app_version} />
       <details className="mt-2" open={o.breadcrumbs.length > 0}>
         <summary className="text-xs text-gray-500 cursor-pointer">Breadcrumbs ({o.breadcrumbs.length})</summary>
         <div className="mt-2">

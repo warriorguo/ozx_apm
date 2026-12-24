@@ -21,6 +21,11 @@ type Config struct {
 	S3          S3Config          `mapstructure:"s3"`
 	// SessionFiles: uploaded AiTelemetry session directories of dev builds (APM-13).
 	SessionFiles SessionFilesConfig `mapstructure:"session_files"`
+	// ReleaseConfigURL is ozx_release's publishing history (its data.json),
+	// from which the admin API shows the switches and values a client had
+	// (APM-29). Read on demand, not stored. Empty: off. Environment:
+	// OZX_RELEASE_CONFIG_URL.
+	ReleaseConfigURL string `mapstructure:"release_config_url"`
 }
 
 // S3Config locates the object store of the session files (APM-13): an
@@ -293,6 +298,9 @@ func Load() (*Config, error) {
 	_ = viper.BindEnv("admin_server.symbols_token", "OZX_SYMBOLS_UPLOAD_TOKEN")
 	viper.SetDefault("admin_server.ops_token", "")
 	_ = viper.BindEnv("admin_server.ops_token", "OZX_ADMIN_OPS_TOKEN")
+
+	viper.SetDefault("release_config_url", "")
+	_ = viper.BindEnv("release_config_url", "OZX_RELEASE_CONFIG_URL")
 
 	viper.SetDefault("ops.context_keys", DefaultOpsContextKeys)
 	_ = viper.BindEnv("ops.context_keys", "OZX_OPS_CONTEXT_KEYS")

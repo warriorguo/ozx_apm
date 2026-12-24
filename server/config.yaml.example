@@ -35,6 +35,11 @@ ops:
   # SDK's country (the device's region setting) is kept instead.
   country_header: ""
 
+# ozx_release's publishing history: the admin UI shows the switches and values
+# a crash or exception was sent under (APM-29). Read on demand, never stored.
+# Empty: off. Also OZX_RELEASE_CONFIG_URL.
+release_config_url: ""           # e.g. https://ozx-release.local.playquota.com/data.json
+
 # ClickHouse database configuration
 # Can also be configured via DATABASE_URL environment variable:
 #   DATABASE_URL=clickhouse://user:password@host:port/database

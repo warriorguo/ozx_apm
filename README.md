@@ -197,6 +197,19 @@ ApmClient.ClearContext();
   network type. The admin shows release builds by default. In the Unity Editor
   events are stored but not uploaded unless `ApmConfig.UploadInEditor = true`.
 
+#### Client config, country and experiments (APM-29)
+
+Set once at boot, when the client config is decided; the Experiments page and
+the config panel of a crash or exception read these keys:
+
+| Key | Value |
+|---|---|
+| `client_config_version` | version of the config in effect, `0` = none |
+| `client_config_env` | `staging` or `prod`: versions are numbered per environment |
+| `data_overrides_version` | version whose data overrides were applied, `0` = none |
+| `country` | two upper-case letters; not set when not known |
+| `exp.<experiment id>` | the arm; only experiments the install takes part in |
+
 ### Custom events, metrics and timers
 
 ```csharp
@@ -626,6 +639,12 @@ All take the common filter (time range, at most 31 days; `app_version`,
 - **GET /api/health/sessions[?by=..|key=dataVersion][&crash_types=native,java,oom,killed][&user_kills=1]** - crash-free sessions and users (force-stops by the player are not crashes unless `user_kills=1`), ANR and exception rates
 - **GET /api/funnel?steps=[{"name":"run_start"},{"name":"room_enter","props":{"roomType":"boss"}}][&window=7200][&by=app_version]** - sessions per step and conversion
 - **GET /api/context/distribution?key=aliveEnemies&metric=fps&bucket=count** - also `metric=jank_rate`
+
+### Client config of an event (admin server, APM-29)
+
+**GET /api/client-config?version=7[&env=prod][&app_version=1.2][&country=PH][&arm=alpha_hp:soft]** -
+version 7 as ozx_release published it, and the switches and overrides that were
+for this client. Read from `OZX_RELEASE_CONFIG_URL`, never stored.
 
 ### Session export (admin server, APM-10)
 

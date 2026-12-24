@@ -5732,3 +5732,41 @@ recordings. This is why both apps are deployed together.
 - A phone (none was attached): IL2CPP, the kill on Android, the 0.3 s when the
   app goes to the background, the cost per frame while sending. iOS.
 - The admin page in a real browser. OZX's side (the calls, flushing).
+
+## APM-29: crashes and frame rate per experiment arm and country, and the config a client ran with (no schema change)
+
+- **Reported as game context** (README, "Client config, country and
+  experiments"): `country`, `exp.<experiment>` = arm, `client_config_version`,
+  `client_config_env`. No SDK or schema change: every page's context filter and
+  grouping already works with them.
+- **Admin page "Experiments"**: per arm (optionally within a country) or per
+  country: crashed sessions with a 95% interval, ANRs, exceptions, FPS p50 / p05,
+  janks per minute. It joins `/api/health/sessions` and
+  `/api/context/distribution`. One build type at a time.
+- **Crash and exception detail**: "Client config vN" opens the switches and data
+  overrides that client had, and says which came from an experiment.
+- **`GET /api/client-config`** reads ozx_release's `data.json` on demand and keeps
+  it in memory for a minute (the last copy is used while ozx_release is down).
+  Country, version and arm-order rules follow ozx_base's `ClientConfigResolver`;
+  the arm is the reported one, never computed. If those rules change there,
+  `internal/clientconfig` must follow.
+- `status` of the answer: `ok`; `ambiguous` when `env` is not given and several
+  environments have the version; `not_found`; `not_configured`. 502 when
+  ozx_release cannot be read.
+
+Configuration: `OZX_RELEASE_CONFIG_URL`, set in `Dockerfile.admin` to
+`https://ozx-release.local.playquota.com/data.json`; empty = off. Only the admin
+app needs it. **Rollback:** redeploy the previous admin app; nothing to undo.
+
+### Verified
+
+- Unit tests with the race detector; the whole integration suite on ClickHouse
+  26.1, 24.1 and 23.8 (S3 tests skipped: no local object store running).
+  `TestAPM29_ArmsAndTheirValues` is the ticket's acceptance with simulated devices.
+- Admin: 211 tests; the page and the panel in Chrome against a local server.
+
+### Not verified
+
+- Real devices: OZX does not report `country`, `exp.*` and `client_config_env` yet
+  (OZX-2683, OZX-2684). Until then the page is empty.
+- Reading ozx_release from inside the cluster.

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { GlobalFilterBar } from '../components/FilterBar'
 import { BreadcrumbList } from '../components/BreadcrumbList'
+import { ClientConfigPanel } from '../components/ClientConfigPanel'
 import { IssueStatusControl } from '../components/IssueStatus'
 import { useFilters } from '../hooks/useFilters'
 import { useCrashDetail } from '../hooks/useApi'
@@ -409,6 +410,9 @@ function ContextSection({ sample: s }: { sample: CrashOccurrence }) {
       ) : (
         <p className="text-xs text-gray-400 mb-3">No game context.</p>
       )}
+      <div className="mb-3">
+        <ClientConfigPanel key={s.event_id} context={s.context} appVersion={s.app_version} />
+      </div>
       <BreadcrumbList lines={s.breadcrumbs ?? []} endLabel={(s.breadcrumbs ?? []).length > 0 ? 'The crash' : undefined} />
       {details.length > 0 && (
         <details className="mt-3">

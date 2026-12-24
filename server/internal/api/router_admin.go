@@ -9,6 +9,7 @@ import (
 
 	"github.com/warriorguo/ozx_apm/server/internal/api/handlers/admin"
 	"github.com/warriorguo/ozx_apm/server/internal/api/middleware"
+	"github.com/warriorguo/ozx_apm/server/internal/clientconfig"
 	"github.com/warriorguo/ozx_apm/server/internal/config"
 	"github.com/warriorguo/ozx_apm/server/internal/opsimport"
 	"github.com/warriorguo/ozx_apm/server/internal/storage"
@@ -75,6 +76,13 @@ func NewAdminRouter(cfg *config.Config, repo *storage.Repository, logger *zap.Lo
 		r.Get("/custom/events/distribution", customHandler.EventDistribution)
 		r.Get("/custom/metrics", customHandler.ListMetrics)
 		r.Get("/custom/metrics/distribution", customHandler.MetricDistribution)
+
+		// The client config an event was sent under (APM-29)
+		clientConfigHandler := admin.NewClientConfigHandler(clientconfig.NewSource(cfg.ReleaseConfigURL), logger)
+		if cfg.ReleaseConfigURL == "" {
+			logger.Info("client config lookup disabled: OZX_RELEASE_CONFIG_URL not configured")
+		}
+		r.Get("/client-config", clientConfigHandler.Get)
 
 		// Memory, session health and funnels (APM-9)
 		analysisHandler := admin.NewAnalysisHandler(repo, logger)

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as api from '../services/api'
 import type {
   AnalysisGroup,
+  ClientConfigRequest,
   FunnelSplit,
   FunnelStep,
   RunPeakMetric,
@@ -240,5 +241,16 @@ export function useSetIssueState() {
         client.invalidateQueries({ queryKey: [key] })
       }
     },
+  })
+}
+
+// APM-29: a published config version never changes.
+export function useClientConfig(request: ClientConfigRequest, enabled: boolean) {
+  return useQuery({
+    queryKey: ['client-config', request],
+    queryFn: () => api.getClientConfig(request),
+    enabled,
+    staleTime: 5 * 60 * 1000,
+    retry: false,
   })
 }

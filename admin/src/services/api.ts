@@ -38,6 +38,8 @@ import type {
   FunnelStep,
   FunnelSplit,
   FunnelResponse,
+  ClientConfigRequest,
+  ClientConfigResponse,
 } from '../types/api'
 
 export const apiConfig = {
@@ -494,4 +496,11 @@ export async function getCustomDistribution(
     truncated: !!data?.truncated,
     rows: data?.rows || [],
   }
+}
+
+// ---- APM-29: the client config of an event ----
+
+export async function getClientConfig(request: ClientConfigRequest): Promise<ClientConfigResponse> {
+  const { data } = await api.get<ClientConfigResponse>('/client-config', { params: request })
+  return data
 }

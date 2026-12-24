@@ -11,6 +11,7 @@ import { ExceptionDetail } from './pages/ExceptionDetail'
 import { Sessions } from './pages/Sessions'
 import { Memory } from './pages/Memory'
 import { Health } from './pages/Health'
+import { Experiments } from './pages/Experiments'
 import { Funnel } from './pages/Funnel'
 import { SessionFiles } from './pages/SessionFiles'
 import { FiltersProvider } from './hooks/useFilters'
@@ -32,6 +33,7 @@ function App() {
             <Route path="custom" element={<Custom />} />
             <Route path="memory" element={<Memory />} />
             <Route path="health" element={<Health />} />
+            <Route path="experiments" element={<Experiments />} />
             <Route path="funnel" element={<Funnel />} />
             <Route path="session-files" element={<SessionFiles />} />
           </Route>
