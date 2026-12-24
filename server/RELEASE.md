@@ -5764,9 +5764,10 @@ app needs it. **Rollback:** redeploy the previous admin app; nothing to undo.
   26.1, 24.1 and 23.8 (S3 tests skipped: no local object store running).
   `TestAPM29_ArmsAndTheirValues` is the ticket's acceptance with simulated devices.
 - Admin: 211 tests; the page and the panel in Chrome against a local server.
+- Deployed to n192 on 2026-12-24 (app 36 release 374, app 38 release 375, together
+  with APM-28): the admin app reads ozx_release from inside the cluster.
 
 ### Not verified
 
 - Real devices: OZX does not report `country`, `exp.*` and `client_config_env` yet
   (OZX-2683, OZX-2684). Until then the page is empty.
-- Reading ozx_release from inside the cluster.
